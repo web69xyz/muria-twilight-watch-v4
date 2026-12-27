@@ -12,1047 +12,745 @@ import gc
 from satpy import Scene
 from pyproj import Transformer
 from datetime import datetime, timezone, timedelta
-from math import radians, sin, cos, asin, sqrt
 
-# ==========================================================
-
-# MURIA TWILIGHT WATCH V4.4.1
-# STABILITY AND MEMORY OPTIMIZATION
-
-==========================================================
 
 st.set_page_config(
-page_title="Muria Twilight Watch V4.4.1",
-page_icon="🛰️",
-layout="wide"
+    page_title="Muria Twilight Watch",
+    page_icon="🛰️",
+    layout="wide"
 )
 
-st.title("🛰️ MURIA TWILIGHT WATCH")
-st.subheader("V4.4.1 — Stability & Memory Optimization")
+st.title("MURIA TWILIGHT WATCH")
+st.subheader("V4.4.2 - Geographic Validation")
 
 st.write(
-"Validasi geografis citra Himawari-9 menggunakan "
-"referensi garis pantai independen Natural Earth."
+    "Monitoring citra Himawari-9 B13 "
+    "dan validasi geografis kawasan Gunung Muria."
 )
-
-==========================================================
-
-1. KONFIGURASI
-
-==========================================================
 
 BUCKET = "https://noaa-himawari9.s3.amazonaws.com/"
 
 COASTLINE_URL = (
-"https://raw.githubusercontent.com/"
-"nvkelso/natural-earth-vector/master/"
-"geojson/ne_50m_coastline.geojson"
+    "https://raw.githubusercontent.com/"
+    "nvkelso/natural-earth-vector/master/"
+    "geojson/ne_50m_coastline.geojson"
 )
 
 MURIA_LAT = -6.66890
 MURIA_LON = 110.90442
 
-EXPECTED_SEGMENTS = [
-f"S{i:02d}10" for i in range(1, 11)
+SEGMENTS = [
+    f"S{i:02d}10" for i in range(1, 11)
 ]
 
-DEFAULT_DATE = datetime(2026, 12, 27).date()
-DEFAULT_TIME = datetime.strptime("16:30", "%H:%M").time()
-
 REFERENCE_POINTS = {
-"Gunung Muria": (110.90442, -6.66890),
-"Jepara": (110.6710, -6.5890),
-"Kudus": (110.8405, -6.8048),
-"Semarang": (110.4203, -6.9667),
-"Yogyakarta": (110.3695, -7.7956),
-"Surabaya": (112.7521, -7.2575),
+    "Gunung Muria": (110.90442, -6.66890),
+    "Jepara": (110.6710, -6.5890),
+    "Kudus": (110.8405, -6.8048),
+    "Semarang": (110.4203, -6.9667),
+    "Yogyakarta": (110.3695, -7.7956),
+    "Surabaya": (112.7521, -7.2575)
 }
 
-DISPLAY_STEP = 8
-
-SESSION = requests.Session()
-SESSION.headers.update({
-"User-Agent": "Muria-Twilight-Watch/4.4.1"
+session = requests.Session()
+session.headers.update({
+    "User-Agent": "Muria-Twilight-Watch/4.4.2"
 })
 
-==========================================================
+display_step = 8
 
-2. FUNGSI MATEMATIKA
 
-==========================================================
-
-def haversine(lon1, lat1, lon2, lat2):
-
-radius = 6371000
-
-lon1, lat1, lon2, lat2 = map(
-    radians,
-    [lon1, lat1, lon2, lat2]
-)
-
-dlon = lon2 - lon1
-dlat = lat2 - lat1
-
-a = (
-    sin(dlat / 2) ** 2
-    + cos(lat1) * cos(lat2)
-    * sin(dlon / 2) ** 2
-)
-
-return 2 * radius * asin(sqrt(a))
-
-def split_contiguous(indices):
-
-if len(indices) == 0:
-    return []
-
-breaks = np.where(np.diff(indices) > 1)[0] + 1
-
-return np.split(indices, breaks)
-
-def download_file(url, destination, timeout=180):
-
-with SESSION.get(
-    url,
-    stream=True,
-    timeout=(20, timeout)
-) as response:
-
+@st.cache_data(ttl=86400)
+def load_coastline():
+    response = requests.get(
+        COASTLINE_URL,
+        timeout=120
+    )
     response.raise_for_status()
+    return response.json()
 
-    with open(destination, "wb") as output:
 
-        for chunk in response.iter_content(
-            chunk_size=1024 * 1024
-        ):
+def download_file(url, path):
+    with session.get(
+        url,
+        stream=True,
+        timeout=(20, 180)
+    ) as response:
 
-            if chunk:
-                output.write(chunk)
+        response.raise_for_status()
 
-==========================================================
+        with open(path, "wb") as file:
+            for chunk in response.iter_content(
+                chunk_size=1024 * 1024
+            ):
+                if chunk:
+                    file.write(chunk)
 
-3. DATA GARIS PANTAI
 
-==========================================================
+def get_coordinates(area, lon, lat):
+    col, row = area.get_array_indices_from_lonlat(
+        np.array([lon]),
+        np.array([lat])
+    )
 
-@st.cache_data(ttl=86400, show_spinner=False)
-def get_coastline():
+    return (
+        int(np.asarray(col).ravel()[0]),
+        int(np.asarray(row).ravel()[0])
+    )
 
-response = requests.get(
-    COASTLINE_URL,
-    timeout=(20, 120)
-)
 
-response.raise_for_status()
+def make_map(
+    values,
+    area,
+    points,
+    coastline,
+    title,
+    zoom=False
+):
+    xmin, ymin, xmax, ymax = area.area_extent
 
-return response.json()
+    fig, ax = plt.subplots(
+        figsize=(11, 8),
+        constrained_layout=True
+    )
 
-==========================================================
+    reduced = values[
+        ::display_step,
+        ::display_step
+    ]
 
-4. WAKTU PENGAMATAN
+    ax.imshow(
+        reduced,
+        origin="upper",
+        cmap="gray",
+        extent=(xmin, xmax, ymin, ymax),
+        interpolation="nearest"
+    )
 
-==========================================================
+    del reduced
+
+    for line_x, line_y in coastline:
+        ax.plot(
+            line_x,
+            line_y,
+            color="cyan",
+            linewidth=0.8
+        )
+
+    for point in points:
+        if point["inside"]:
+            ax.scatter(
+                point["x"],
+                point["y"],
+                color="yellow",
+                marker="+",
+                s=90
+            )
+
+            ax.annotate(
+                point["name"],
+                (point["x"], point["y"]),
+                xytext=(5, 5),
+                textcoords="offset points",
+                color="white",
+                fontsize=8
+            )
+
+    if zoom:
+        muria = next(
+            p for p in points
+            if p["name"] == "Gunung Muria"
+        )
+
+        radius = 450000
+
+        ax.set_xlim(
+            muria["x"] - radius,
+            muria["x"] + radius
+        )
+
+        ax.set_ylim(
+            muria["y"] - radius,
+            muria["y"] + radius
+        )
+    else:
+        ax.set_xlim(xmin, xmax)
+        ax.set_ylim(ymin, ymax)
+
+    ax.set_title(title)
+    ax.set_xlabel("Projection X (meter)")
+    ax.set_ylabel("Projection Y (meter)")
+
+    return fig
+
 
 st.header("1. Waktu Pengamatan")
 
-col_a, col_b = st.columns(2)
+col1, col2 = st.columns(2)
 
-with col_a:
+with col1:
+    selected_date = st.date_input(
+        "Tanggal UTC",
+        value=datetime(2026, 12, 27).date()
+    )
 
-observation_date = st.date_input(
-    "Tanggal UTC",
-    value=DEFAULT_DATE
-)
+with col2:
+    selected_time = st.time_input(
+        "Waktu UTC",
+        value=datetime.strptime(
+            "16:30",
+            "%H:%M"
+        ).time()
+    )
 
-with col_b:
-
-observation_time = st.time_input(
-    "Waktu UTC",
-    value=DEFAULT_TIME
-)
-
-observation_datetime = datetime.combine(
-observation_date,
-observation_time
+observation = datetime.combine(
+    selected_date,
+    selected_time
 ).replace(tzinfo=timezone.utc)
 
-wib_datetime = observation_datetime + timedelta(hours=7)
-
-PREFIX = (
-"AHI-L1b-FLDK/"
-+ observation_datetime.strftime("%Y/%m/%d/%H%M/")
-)
+wib = observation + timedelta(hours=7)
 
 st.info(
-f"Waktu UTC: {observation_datetime:%Y-%m-%d %H:%M} | "
-f"Waktu WIB: {wib_datetime:%Y-%m-%d %H:%M}"
+    f"UTC: {observation:%Y-%m-%d %H:%M} | "
+    f"WIB: {wib:%Y-%m-%d %H:%M}"
 )
 
 if not st.button(
-"🚀 Mulai Validasi Geografis",
-type="primary"
+    "MULAI VALIDASI GEOGRAFIS",
+    type="primary"
 ):
+    st.stop()
 
-st.info(
-    "Pilih waktu pengamatan dan tekan tombol mulai."
-)
 
-st.stop()
+st.header("2. Menghubungkan NOAA Himawari-9")
 
-==========================================================
-
-5. INVENTARIS SEGMEN NOAA
-
-==========================================================
-
-st.header("2. Inventaris Segmen B13")
-
-status = st.status(
-"Menghubungkan ke NOAA Himawari-9...",
-expanded=True
+prefix = (
+    "AHI-L1b-FLDK/"
+    + observation.strftime("%Y/%m/%d/%H%M/")
 )
 
 try:
-
-response = SESSION.get(
-    BUCKET,
-    params={
-        "list-type": "2",
-        "prefix": PREFIX
-    },
-    timeout=(20, 60)
-)
-
-response.raise_for_status()
-
-root = ET.fromstring(response.content)
-
-namespace = {
-    "s3": "http://s3.amazonaws.com/doc/2006-03-01/"
-}
-
-all_keys = [
-    item.text
-    for item in root.findall(
-        ".//s3:Contents/s3:Key",
-        namespace
+    response = session.get(
+        BUCKET,
+        params={
+            "list-type": "2",
+            "prefix": prefix
+        },
+        timeout=60
     )
-    if item.text
-]
 
-segment_keys = {}
+    response.raise_for_status()
 
-for segment in EXPECTED_SEGMENTS:
+    root = ET.fromstring(response.content)
 
-    matching = [
-        key for key in all_keys
-        if f"_B13_FLDK_R20_{segment}.DAT.bz2" in key
+    namespace = {
+        "s3": "http://s3.amazonaws.com/doc/2006-03-01/"
+    }
+
+    keys = [
+        item.text
+        for item in root.findall(
+            ".//s3:Contents/s3:Key",
+            namespace
+        )
+        if item.text
     ]
 
-    if matching:
-        segment_keys[segment] = matching[0]
+    segment_files = {}
 
-missing = [
-    segment for segment in EXPECTED_SEGMENTS
-    if segment not in segment_keys
-]
+    for segment in SEGMENTS:
+        matches = [
+            key for key in keys
+            if f"_B13_FLDK_R20_{segment}.DAT.bz2" in key
+        ]
 
-st.metric(
-    "Segmen ditemukan",
-    len(segment_keys)
-)
+        if matches:
+            segment_files[segment] = matches[0]
 
-st.metric(
-    "Total segmen",
-    len(EXPECTED_SEGMENTS)
-)
+    missing = [
+        segment for segment in SEGMENTS
+        if segment not in segment_files
+    ]
 
-if missing:
-
-    status.update(
-        label="Inventaris NOAA tidak lengkap",
-        state="error"
+    st.write(
+        f"Segmen ditemukan: {len(segment_files)}/10"
     )
 
-    st.error(
-        "Segmen hilang: " + ", ".join(missing)
-    )
-
-    st.stop()
-
-status.update(
-    label="Koneksi NOAA berhasil",
-    state="complete"
-)
-
-st.success(
-    "Seluruh 10 segmen B13 ditemukan."
-)
+    if missing:
+        st.error(
+            "Segmen tidak ditemukan: "
+            + ", ".join(missing)
+        )
+        st.stop()
 
 except Exception as error:
+    st.error("Koneksi NOAA gagal.")
+    st.exception(error)
+    st.stop()
 
-status.update(
-    label="Koneksi NOAA gagal",
-    state="error"
-)
-
-st.exception(error)
-st.stop()
-
-==========================================================
-
-6. DOWNLOAD DAN DEKOMPRESI
-
-==========================================================
 
 st.header("3. Download dan Dekompresi")
 
-progress = st.progress(0)
+temp_dir = tempfile.mkdtemp(
+    prefix="muria_watch_"
+)
 
 downloaded_files = []
 
-temp_dir = tempfile.mkdtemp(
-prefix="muria_twilight_"
-)
-
-download_status = st.status(
-"Menyiapkan pengunduhan...",
-expanded=True
-)
+progress = st.progress(0)
+status = st.empty()
 
 try:
+    for index, segment in enumerate(SEGMENTS):
 
-for index, segment in enumerate(EXPECTED_SEGMENTS):
+        key = segment_files[segment]
+        filename = os.path.basename(key)
 
-    key = segment_keys[segment]
+        compressed_path = os.path.join(
+            temp_dir,
+            filename
+        )
 
-    filename = os.path.basename(key)
+        raw_path = os.path.join(
+            temp_dir,
+            filename[:-4]
+        )
 
-    compressed_path = os.path.join(
-        temp_dir,
-        filename
+        status.write(
+            f"Mengunduh {segment}..."
+        )
+
+        download_file(
+            BUCKET + key,
+            compressed_path
+        )
+
+        status.write(
+            f"Mendekompresi {segment}..."
+        )
+
+        with bz2.open(
+            compressed_path,
+            "rb"
+        ) as source:
+
+            with open(
+                raw_path,
+                "wb"
+            ) as target:
+
+                while True:
+                    chunk = source.read(
+                        1024 * 1024
+                    )
+
+                    if not chunk:
+                        break
+
+                    target.write(chunk)
+
+        downloaded_files.append(raw_path)
+
+        os.remove(compressed_path)
+
+        progress.progress(
+            (index + 1) / 10
+        )
+
+    status.success(
+        "10 segmen berhasil diunduh."
     )
-
-    raw_path = os.path.join(
-        temp_dir,
-        filename[:-4]
-    )
-
-    download_status.write(
-        f"Mengunduh segmen {index + 1}/10: {segment}"
-    )
-
-    download_file(
-        BUCKET + key,
-        compressed_path,
-        timeout=180
-    )
-
-    download_status.write(
-        f"Dekompresi segmen {index + 1}/10"
-    )
-
-    with bz2.open(compressed_path, "rb") as source:
-
-        with open(raw_path, "wb") as target:
-
-            while True:
-
-                chunk = source.read(1024 * 1024)
-
-                if not chunk:
-                    break
-
-                target.write(chunk)
-
-    downloaded_files.append(raw_path)
-
-    os.remove(compressed_path)
-
-    progress.progress(
-        (index + 1) / len(EXPECTED_SEGMENTS)
-    )
-
-download_status.update(
-    label="Download dan dekompresi berhasil",
-    state="complete"
-)
 
 except Exception as error:
+    st.error("Download atau dekompresi gagal.")
+    st.exception(error)
+    st.stop()
 
-download_status.update(
-    label="Download gagal",
-    state="error"
-)
-
-st.exception(error)
-st.stop()
-
-==========================================================
-
-7. PEMROSESAN SATPY
-
-==========================================================
 
 st.header("4. Pemrosesan Satpy")
 
-satpy_status = st.status(
-"Memproses citra Himawari-9 B13...",
-expanded=True
-)
-
 try:
-
-satpy_status.write(
-    "Membaca 10 segmen HSD..."
-)
-
-scene = Scene(
-    filenames=downloaded_files,
-    reader="ahi_hsd"
-)
-
-satpy_status.write(
-    "Memuat kanal B13..."
-)
-
-scene.load(["B13"])
-
-dataset = scene["B13"]
-
-area = dataset.attrs.get("area")
-
-if area is None:
-
-    raise ValueError(
-        "Metadata area tidak tersedia."
+    status = st.status(
+        "Memproses citra B13...",
+        expanded=True
     )
 
-satpy_status.write(
-    "Menghitung array citra..."
-)
-
-values = np.asarray(
-    dataset.data.compute(),
-    dtype=np.float32
-)
-
-height, width = values.shape
-
-if tuple(area.shape) != tuple(values.shape):
-
-    raise ValueError(
-        "Dimensi area dan citra berbeda."
+    scene = Scene(
+        filenames=downloaded_files,
+        reader="ahi_hsd"
     )
 
-satpy_status.update(
-    label="Pemrosesan Satpy berhasil",
-    state="complete"
-)
+    status.write("Memuat kanal B13...")
+
+    scene.load(["B13"])
+
+    dataset = scene["B13"]
+
+    area = dataset.attrs["area"]
+
+    status.write("Menghitung data citra...")
+
+    values = np.asarray(
+        dataset.data.compute(),
+        dtype=np.float32
+    )
+
+    if tuple(values.shape) != tuple(area.shape):
+        raise ValueError(
+            "Dimensi citra tidak sesuai dengan metadata area."
+        )
+
+    height, width = values.shape
+
+    status.update(
+        label="Pemrosesan Satpy berhasil.",
+        state="complete"
+    )
 
 except Exception as error:
+    st.error("Pemrosesan Satpy gagal.")
+    st.exception(error)
+    st.stop()
 
-satpy_status.update(
-    label="Pemrosesan Satpy gagal",
-    state="error"
-)
 
-st.exception(error)
-st.stop()
-
-==========================================================
-
-8. INFORMASI DATA
-
-==========================================================
-
-st.header("5. Informasi Hasil")
+st.header("5. Informasi Citra")
 
 valid_count = int(
-np.count_nonzero(np.isfinite(values))
+    np.isfinite(values).sum()
 )
 
 valid_percentage = (
-valid_count / values.size * 100
+    valid_count / values.size * 100
 )
 
-col1, col2, col3 = st.columns(3)
+c1, c2, c3 = st.columns(3)
 
-col1.metric(
-"Dimensi Citra",
-f"{width:,} × {height:,}"
+c1.metric(
+    "Ukuran Citra",
+    f"{width:,} x {height:,}"
 )
 
-col2.metric(
-"Piksel Valid",
-f"{valid_percentage:.2f}%"
+c2.metric(
+    "Piksel Valid",
+    f"{valid_percentage:.2f}%"
 )
 
-col3.metric(
-"Jumlah Piksel Valid",
-f"{valid_count:,}"
+c3.metric(
+    "Piksel Terisi",
+    f"{valid_count:,}"
 )
 
 st.write(f"Area ID: {area.area_id}")
-st.write(f"Proyeksi: {area.crs}")
+st.write(f"CRS: {area.crs}")
 
-st.write(
-f"Ukuran array: {values.nbytes / (1024**2):.2f} MB"
-)
+st.header("6. Visualisasi Kanal B13")
 
-==========================================================
-
-9. VISUALISASI B13
-
-==========================================================
-
-st.header("6. Citra Inframerah B13")
-
-display_values = values[
-::DISPLAY_STEP,
-::DISPLAY_STEP
+reduced = values[
+    ::display_step,
+    ::display_step
 ]
 
 fig, ax = plt.subplots(
-figsize=(10, 7),
-constrained_layout=True
+    figsize=(10, 7)
 )
 
-im = ax.imshow(
-display_values,
-cmap="inferno",
-origin="upper"
+image = ax.imshow(
+    reduced,
+    cmap="inferno",
+    origin="upper"
 )
 
-ax.set_title(
-"Himawari-9 B13 — Reduced Display Resolution"
-)
-
-ax.set_xlabel("Column / 8")
-ax.set_ylabel("Row / 8")
+ax.set_title("Himawari-9 B13")
 
 fig.colorbar(
-im,
-ax=ax,
-label="Brightness Temperature (K)"
+    image,
+    ax=ax,
+    label="Brightness Temperature (K)"
 )
 
 st.pyplot(
-fig,
-width="stretch"
+    fig,
+    width="stretch"
 )
 
 plt.close(fig)
 
-del display_values
+del reduced
 gc.collect()
 
-==========================================================
 
-10. TRANSFORMASI KOORDINAT
-
-==========================================================
-
-st.header("7. Transformasi Geografis")
+st.header("7. Validasi Koordinat")
 
 try:
+    forward = Transformer.from_crs(
+        "EPSG:4326",
+        area.crs,
+        always_xy=True
+    )
 
-transformer = Transformer.from_crs(
-    "EPSG:4326",
-    area.crs,
-    always_xy=True
-)
+    reverse = Transformer.from_crs(
+        area.crs,
+        "EPSG:4326",
+        always_xy=True
+    )
 
-reverse_transformer = Transformer.from_crs(
-    area.crs,
-    "EPSG:4326",
-    always_xy=True
-)
+    points = []
 
-st.success(
-    "Transformasi koordinat berhasil."
-)
+    for name, coordinates in REFERENCE_POINTS.items():
+
+        lon, lat = coordinates
+
+        x, y = forward.transform(
+            lon,
+            lat
+        )
+
+        col, row = get_coordinates(
+            area,
+            lon,
+            lat
+        )
+
+        inside = (
+            0 <= col < width
+            and 0 <= row < height
+        )
+
+        if inside:
+            pixel_valid = bool(
+                np.isfinite(values[row, col])
+            )
+        else:
+            pixel_valid = False
+
+        reverse_lon, reverse_lat = reverse.transform(
+            x,
+            y
+        )
+
+        error = (
+            np.sqrt(
+                (reverse_lon - lon) ** 2
+                + (reverse_lat - lat) ** 2
+            ) * 111000
+        )
+
+        points.append({
+            "name": name,
+            "lon": lon,
+            "lat": lat,
+            "x": x,
+            "y": y,
+            "col": col,
+            "row": row,
+            "inside": inside,
+            "pixel_valid": pixel_valid,
+            "error": error
+        })
+
+    table = pd.DataFrame([
+        {
+            "Lokasi": p["name"],
+            "Longitude": p["lon"],
+            "Latitude": p["lat"],
+            "Column": p["col"],
+            "Row": p["row"],
+            "Dalam Area": p["inside"],
+            "Piksel Valid": p["pixel_valid"],
+            "Round Trip (perkiraan m)": round(
+                p["error"], 2
+            )
+        }
+        for p in points
+    ])
+
+    st.dataframe(
+        table,
+        width="stretch",
+        hide_index=True
+    )
 
 except Exception as error:
+    st.error("Validasi koordinat gagal.")
+    st.exception(error)
+    st.stop()
 
-st.error(
-    f"Transformasi gagal: {error}"
-)
 
-st.stop()
-
-==========================================================
-
-11. REFERENSI TITIK GEOGRAFIS
-
-==========================================================
-
-st.header("8. Pemeriksaan Titik Geografis")
-
-points = []
-
-for name, (lon, lat) in REFERENCE_POINTS.items():
-
-x, y = transformer.transform(
-    lon,
-    lat
-)
-
-col, row = area.get_array_indices_from_lonlat(
-    np.array([lon]),
-    np.array([lat])
-)
-
-col = int(
-    np.asarray(col).ravel()[0]
-)
-
-row = int(
-    np.asarray(row).ravel()[0]
-)
-
-inside = (
-    0 <= col < width
-    and 0 <= row < height
-)
-
-reverse_lon, reverse_lat = (
-    reverse_transformer.transform(x, y)
-)
-
-error = haversine(
-    lon,
-    lat,
-    reverse_lon,
-    reverse_lat
-)
-
-pixel_valid = (
-    bool(np.isfinite(values[row, col]))
-    if inside else False
-)
-
-points.append({
-    "name": name,
-    "lon": lon,
-    "lat": lat,
-    "x": x,
-    "y": y,
-    "col": col,
-    "row": row,
-    "inside": inside,
-    "error": error,
-    "pixel_valid": pixel_valid
-})
-
-point_table = pd.DataFrame([
-
-{
-    "Titik": p["name"],
-    "Longitude": p["lon"],
-    "Latitude": p["lat"],
-    "Column": p["col"],
-    "Row": p["row"],
-    "Selisih Transformasi (m)": round(
-        p["error"], 3
-    ),
-    "Piksel Valid": p["pixel_valid"],
-    "Dalam Area": p["inside"]
-}
-
-for p in points
-
-])
-
-st.dataframe(
-point_table,
-width="stretch",
-hide_index=True
-)
-
-==========================================================
-
-12. GARIS PANTAI NATURAL EARTH
-
-==========================================================
-
-st.header("9. Referensi Garis Pantai Natural Earth")
-
-coast_status = st.status(
-"Mengambil referensi garis pantai...",
-expanded=True
-)
+st.header("8. Referensi Garis Pantai")
 
 try:
+    coastline_data = load_coastline()
 
-coastline_data = get_coastline()
-
-features = coastline_data.get(
-    "features",
-    []
-)
-
-coast_status.update(
-    label="Data Natural Earth berhasil diunduh",
-    state="complete"
-)
-
-st.success(
-    f"Jumlah fitur garis pantai: {len(features):,}"
-)
-
-except Exception as error:
-
-coast_status.update(
-    label="Pengambilan garis pantai gagal",
-    state="error"
-)
-
-st.exception(error)
-st.stop()
-
-==========================================================
-
-13. TRANSFORMASI GARIS PANTAI
-
-==========================================================
-
-st.header("10. Overlay Garis Pantai")
-
-xmin, ymin, xmax, ymax = area.area_extent
-
-coast_x = []
-coast_y = []
-
-processed_lines = 0
-
-for feature in features:
-
-geometry = feature.get("geometry")
-
-if not geometry:
-    continue
-
-geom_type = geometry.get("type")
-
-coordinates = geometry.get(
-    "coordinates",
-    []
-)
-
-if geom_type == "LineString":
-
-    lines = [coordinates]
-
-elif geom_type == "MultiLineString":
-
-    lines = coordinates
-
-else:
-
-    continue
-
-for line in lines:
-
-    if len(line) < 2:
-        continue
-
-    coords = np.asarray(
-        line,
-        dtype=np.float64
+    coastline_features = coastline_data.get(
+        "features",
+        []
     )
 
-    lons = coords[:, 0]
-    lats = coords[:, 1]
+    coastline = []
 
-    mask = (
-        (lons >= 104)
-        & (lons <= 116)
-        & (lats >= -12)
-        & (lats <= 2)
-    )
+    for feature in coastline_features:
 
-    selected_indices = np.flatnonzero(mask)
+        geometry = feature.get("geometry")
 
-    if len(selected_indices) < 2:
-        continue
-
-    for group in split_contiguous(selected_indices):
-
-        if len(group) < 2:
+        if not geometry:
             continue
 
-        selected_lon = lons[group]
-        selected_lat = lats[group]
+        geom_type = geometry.get("type")
+        coordinates = geometry.get("coordinates", [])
 
-        xx, yy = transformer.transform(
-            selected_lon,
-            selected_lat
-        )
+        if geom_type == "LineString":
+            lines = [coordinates]
+        elif geom_type == "MultiLineString":
+            lines = coordinates
+        else:
+            continue
 
-        xx = np.asarray(xx)
-        yy = np.asarray(yy)
+        for line in lines:
 
-        finite = (
-            np.isfinite(xx)
-            & np.isfinite(yy)
-        )
+            if len(line) < 2:
+                continue
 
-        inside_extent = (
-            finite
-            & (xx >= xmin - 200000)
-            & (xx <= xmax + 200000)
-            & (yy >= ymin - 200000)
-            & (yy <= ymax + 200000)
-        )
-
-        if np.count_nonzero(inside_extent) >= 2:
-
-            coast_x.append(
-                xx[inside_extent]
+            coords = np.asarray(
+                line,
+                dtype=np.float64
             )
 
-            coast_y.append(
-                yy[inside_extent]
+            lon = coords[:, 0]
+            lat = coords[:, 1]
+
+            mask = (
+                (lon >= 104)
+                & (lon <= 116)
+                & (lat >= -12)
+                & (lat <= 2)
             )
 
-    processed_lines += 1
+            if np.count_nonzero(mask) < 2:
+                continue
 
-if not coast_x:
+            x, y = forward.transform(
+                lon[mask],
+                lat[mask]
+            )
 
-st.error(
-    "Tidak ditemukan garis pantai dalam area citra."
-)
+            x = np.asarray(x)
+            y = np.asarray(y)
 
-st.stop()
+            finite = (
+                np.isfinite(x)
+                & np.isfinite(y)
+            )
 
-st.success(
-f"Segmen garis pantai diproses: {processed_lines:,}"
-)
+            if np.count_nonzero(finite) >= 2:
+                coastline.append(
+                    (x[finite], y[finite])
+                )
 
-==========================================================
+    if not coastline:
+        st.warning(
+            "Garis pantai tidak ditemukan pada area ini."
+        )
 
-14. FUNGSI VISUALISASI PETA
+    else:
+        st.success(
+            f"{len(coastline)} bagian garis pantai berhasil diproses."
+        )
 
-==========================================================
+except Exception as error:
+    st.error("Data garis pantai gagal diproses.")
+    st.exception(error)
+    st.stop()
 
-def draw_map(
-values,
-area,
-points,
-coast_x,
-coast_y,
-title,
-xlim=None,
-ylim=None
-):
 
-xmin, ymin, xmax, ymax = area.area_extent
+st.header("9. Peta Satelit dan Garis Pantai")
 
-fig, ax = plt.subplots(
-    figsize=(12, 9),
-    constrained_layout=True
-)
+if coastline:
 
-display = values[
-    ::DISPLAY_STEP,
-    ::DISPLAY_STEP
-]
-
-ax.imshow(
-    display,
-    cmap="gray",
-    origin="upper",
-    extent=(xmin, xmax, ymin, ymax),
-    interpolation="nearest"
-)
-
-del display
-
-for xx, yy in zip(coast_x, coast_y):
-
-    ax.plot(
-        xx,
-        yy,
-        color="cyan",
-        linewidth=0.8
+    fig = make_map(
+        values,
+        area,
+        points,
+        coastline,
+        "Himawari-9 B13 - Full Area"
     )
 
-for p in points:
-
-    if not p["inside"]:
-        continue
-
-    marker_color = (
-        "lime"
-        if p["name"] == "Gunung Muria"
-        else "yellow"
+    st.pyplot(
+        fig,
+        width="stretch"
     )
 
-    ax.scatter(
-        p["x"],
-        p["y"],
-        color=marker_color,
-        marker="+",
-        s=100,
-        linewidths=2
+    plt.close(fig)
+
+    fig = make_map(
+        values,
+        area,
+        points,
+        coastline,
+        "Central Java - Muria Detail",
+        zoom=True
     )
 
-    ax.annotate(
-        p["name"],
-        (p["x"], p["y"]),
-        xytext=(5, 5),
-        textcoords="offset points",
-        color="white",
-        fontsize=8
+    st.pyplot(
+        fig,
+        width="stretch"
     )
 
-if xlim is not None:
-    ax.set_xlim(*xlim)
-else:
-    ax.set_xlim(xmin, xmax)
+    plt.close(fig)
 
-if ylim is not None:
-    ax.set_ylim(*ylim)
-else:
-    ax.set_ylim(ymin, ymax)
 
-ax.set_title(title)
-ax.set_xlabel("Projection X (meter)")
-ax.set_ylabel("Projection Y (meter)")
-
-return fig
-
-==========================================================
-
-15. PETA SATELIT DAN GARIS PANTAI
-
-==========================================================
-
-st.header("11. Peta Satelit dan Garis Pantai")
-
-fig = draw_map(
-values,
-area,
-points,
-coast_x,
-coast_y,
-"Himawari-9 B13 + Natural Earth Coastline"
-)
-
-st.pyplot(
-fig,
-width="stretch"
-)
-
-plt.close(fig)
-
-gc.collect()
-
-==========================================================
-
-16. ZOOM JAWA TENGAH
-
-==========================================================
-
-st.header("12. Detail Jawa Tengah dan Gunung Muria")
-
-center_x, center_y = transformer.transform(
-MURIA_LON,
-MURIA_LAT
-)
-
-zoom_radius = 450000
-
-fig = draw_map(
-values,
-area,
-points,
-coast_x,
-coast_y,
-"Central Java — Independent Coastline Overlay",
-xlim=(
-center_x - zoom_radius,
-center_x + zoom_radius
-),
-ylim=(
-center_y - zoom_radius,
-center_y + zoom_radius
-)
-)
-
-st.pyplot(
-fig,
-width="stretch"
-)
-
-plt.close(fig)
-
-gc.collect()
-
-==========================================================
-
-17. STATUS VALIDASI
-
-==========================================================
-
-st.header("13. Status Validasi")
+st.header("10. Hasil Validasi Gunung Muria")
 
 muria = next(
-p for p in points
-if p["name"] == "Gunung Muria"
+    p for p in points
+    if p["name"] == "Gunung Muria"
 )
 
 if muria["inside"] and muria["pixel_valid"]:
 
-st.success(
-    "Piksel referensi Muria berada di dalam citra "
-    "dan mempunyai data B13 valid."
-)
+    st.success(
+        "Piksel Gunung Muria berada di dalam area "
+        "dan mempunyai data valid."
+    )
 
 else:
 
-st.error(
-    "Piksel referensi Muria berada di luar area "
-    "atau tidak mempunyai data valid."
+    st.error(
+        "Piksel Gunung Muria tidak valid atau di luar area."
+    )
+
+st.write(
+    f"Latitude: {MURIA_LAT}"
 )
 
 st.write(
-f"Koordinat referensi: {MURIA_LAT}, {MURIA_LON}"
+    f"Longitude: {MURIA_LON}"
 )
 
 st.write(
-f"Column: {muria['col']} | Row: {muria['row']}"
+    f"Column: {muria['col']}"
 )
 
 st.write(
-f"Selisih transformasi internal: "
-f"{muria['error']:.3f} meter"
+    f"Row: {muria['row']}"
 )
 
-st.info(
-"Overlay garis pantai merupakan pemeriksaan visual "
-"menggunakan referensi geografis independen. "
-"Natural Earth 1:50m memiliki generalisasi kartografis "
-"dan tidak dapat digunakan untuk menyatakan akurasi "
-"posisi tingkat ratusan meter."
+st.write(
+    f"Transformasi internal: {muria['error']:.2f} meter (perkiraan)"
 )
 
 st.warning(
-"B13 merupakan kanal inframerah termal. "
-"Citra ini belum menunjukkan warna visual langit senja."
+    "Validasi transformasi internal tidak membuktikan "
+    "akurasi geografis absolut. Perlu pembandingan "
+    "dengan titik referensi independen."
 )
 
-st.divider()
+st.info(
+    "Kanal B13 merupakan inframerah termal, "
+    "bukan citra warna visual langit senja."
+)
 
 st.success(
-"TAHAP V4.4.1 SELESAI."
-)
-
-st.caption(
-"MURIA TWILIGHT WATCH V4.4.1 | "
-"NOAA Himawari-9 | Natural Earth | "
-"Independent Geographic Validation"
+    "PENGOLAHAN V4.4.2 SELESAI"
 )
 
 del scene
