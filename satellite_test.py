@@ -8,53 +8,129 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 from satpy import Scene
+from datetime import datetime, timezone
+from math import radians, sin, cos, asin, sqrt
 
-# ==================================================
-# KONFIGURASI APLIKASI
-# ==================================================
+
+# ==========================================================
+# MURIA TWILIGHT WATCH V4.2
+# Geographic Accuracy Test
+# ==========================================================
 
 st.set_page_config(
-    page_title="Muria Twilight Watch",
+    page_title="Muria Twilight Watch V4.2",
     page_icon="🛰️",
     layout="wide"
 )
 
 st.title("🛰️ MURIA TWILIGHT WATCH")
-st.subheader("V4.1 — Muria Geographic Validation")
+st.subheader("V4.2 — Geographic Accuracy Test")
 
 st.write(
-    "Pengumpulan 10 segmen Himawari-9 kanal B13 "
-    "dan pemeriksaan koordinat geografis Gunung Muria."
+    "Pengumpulan segmen Himawari-9 kanal B13, "
+    "pemrosesan Satpy, dan validasi koordinat Gunung Muria."
 )
 
-# ==================================================
-# KONFIGURASI DATA
-# ==================================================
+# ==========================================================
+# KONFIGURASI
+# ==========================================================
 
 BUCKET = "https://noaa-himawari9.s3.amazonaws.com/"
 
-PREFIX = "AHI-L1b-FLDK/2026/12/27/1630/"
+MURIA_LAT = -6.66890
+MURIA_LON = 110.90442
 
 EXPECTED_SEGMENTS = [
     f"S{i:02d}10" for i in range(1, 11)
 ]
 
-MURIA_LAT = -6.66890
-MURIA_LON = 110.90442
+# Contoh waktu pengamatan:
+# 27 Desember 2026, 16:30 UTC = 23:30 WIB
 
-# ==================================================
-# 1. PENCARIAN SEGMEN NOAA
-# ==================================================
+DEFAULT_DATE = datetime(2026, 12, 27).date()
+DEFAULT_TIME = datetime.strptime("16:30", "%H:%M").time()
 
-@st.cache_data(ttl=3600)
-def find_segments():
+
+# ==========================================================
+# FUNGSI JARAK GEOGRAFIS
+# ==========================================================
+
+def haversine(lon1, lat1, lon2, lat2):
+
+    radius = 6371000
+
+    lon1, lat1, lon2, lat2 = map(
+        radians,
+        [lon1, lat1, lon2, lat2]
+    )
+
+    dlon = lon2 - lon1
+    dlat = lat2 - lat1
+
+    a = (
+        sin(dlat / 2) ** 2
+        + cos(lat1)
+        * cos(lat2)
+        * sin(dlon / 2) ** 2
+    )
+
+    return 2 * radius * asin(sqrt(a))
+
+
+# ==========================================================
+# PILIH WAKTU PENGAMATAN
+# ==========================================================
+
+st.header("1. Waktu Pengamatan")
+
+col_a, col_b = st.columns(2)
+
+with col_a:
+    observation_date = st.date_input(
+        "Tanggal UTC",
+        value=DEFAULT_DATE
+    )
+
+with col_b:
+    observation_time = st.time_input(
+        "Waktu UTC",
+        value=DEFAULT_TIME
+    )
+
+observation_datetime = datetime.combine(
+    observation_date,
+    observation_time
+).replace(tzinfo=timezone.utc)
+
+date_path = observation_datetime.strftime("%Y/%m/%d")
+time_path = observation_datetime.strftime("%H%M")
+
+PREFIX = f"AHI-L1b-FLDK/{date_path}/{time_path}/"
+
+st.info(
+    f"Waktu UTC: {observation_datetime.strftime('%Y-%m-%d %H:%M')} | "
+    f"Waktu WIB: {observation_datetime.strftime('%Y-%m-%d %H:%M')} "
+    "UTC+7"
+)
+
+if not st.button("🚀 Mulai Pengumpulan dan Pemrosesan", type="primary"):
+    st.info("Pilih waktu pengamatan, kemudian tekan tombol mulai.")
+    st.stop()
+
+
+# ==========================================================
+# 2. INVENTARIS SEGMEN
+# ==========================================================
+
+st.header("2. Inventaris Segmen B13")
+
+try:
 
     response = requests.get(
         BUCKET,
         params={
             "list-type": "2",
-            "prefix": PREFIX,
-            "max-keys": "1000"
+            "prefix": PREFIX
         },
         timeout=60
     )
@@ -67,488 +143,588 @@ def find_segments():
         "s3": "http://s3.amazonaws.com/doc/2006-03-01/"
     }
 
-    keys = []
+    all_keys = [
+        item.text
+        for item in root.findall(".//s3:Contents/s3:Key", namespace)
+        if item.text
+    ]
 
-    for item in root.findall("s3:Contents", namespace):
+    segment_keys = {}
 
-        key = item.findtext(
-            "s3:Key",
-            namespaces=namespace
-        )
+    for segment in EXPECTED_SEGMENTS:
 
-        if (
-            key
-            and "_B13_FLDK_R20_" in key
-            and key.endswith(".DAT.bz2")
-        ):
-            keys.append(key)
+        matching = [
+            key for key in all_keys
+            if f"_B13_FLDK_R20_{segment}.DAT.bz2" in key
+        ]
 
-    return sorted(keys)
+        if matching:
+            segment_keys[segment] = matching[0]
 
-
-# ==================================================
-# 2. PROSES UTAMA
-# ==================================================
-
-try:
-
-    # ----------------------------------------------
-    # MENCARI SEGMEN
-    # ----------------------------------------------
-
-    st.markdown("## 1. Inventaris Segmen B13")
-
-    with st.spinner("Memeriksa direktori NOAA..."):
-        segment_keys = find_segments()
-
-    segment_map = {}
-
-    for key in segment_keys:
-
-        filename = key.split("/")[-1]
-
-        for segment in EXPECTED_SEGMENTS:
-
-            if f"_{segment}.DAT.bz2" in filename:
-                segment_map[segment] = key
-
-    found = sorted(segment_map.keys())
-
+    found = len(segment_keys)
     missing = [
         segment
         for segment in EXPECTED_SEGMENTS
-        if segment not in segment_map
+        if segment not in segment_keys
     ]
 
-    col1, col2, col3 = st.columns(3)
+    st.metric("Segmen Ditemukan", found)
+    st.metric("Total Segmen", len(EXPECTED_SEGMENTS))
+    st.metric("Segmen Hilang", len(missing))
 
-    col1.metric("Segmen Ditemukan", len(found))
-    col2.metric("Total Segmen", 10)
-    col3.metric("Segmen Hilang", len(missing))
+    st.write("Segmen ditemukan:")
 
-    st.write("Daftar segmen:")
-
-    st.code(
-        "\n".join(found) if found else "Belum ditemukan"
+    st.write(
+        ", ".join(segment_keys.keys())
+        if segment_keys
+        else "Belum ditemukan."
     )
 
     if missing:
 
-        st.error(
-            "Pengumpulan dihentikan karena masih ada "
-            "segmen yang belum ditemukan."
+        st.warning(
+            "Segmen belum lengkap: " + ", ".join(missing)
         )
-
-        st.code("\n".join(missing))
 
         st.stop()
 
     st.success("Seluruh 10 segmen B13 ditemukan.")
 
-    # ----------------------------------------------
-    # DOWNLOAD DAN DEKOMPRESI
-    # ----------------------------------------------
+except Exception as e:
 
-    st.markdown("## 2. Mengunduh Segmen")
+    st.error(f"Gagal memeriksa inventaris segmen: {e}")
+    st.stop()
 
-    progress = st.progress(0)
 
-    downloaded_files = []
+# ==========================================================
+# 3. DOWNLOAD DAN DEKOMPRESI
+# ==========================================================
 
-    with tempfile.TemporaryDirectory() as temp_dir:
+st.header("3. Mengunduh Segmen")
 
-        for index, segment in enumerate(EXPECTED_SEGMENTS):
+downloaded_files = []
 
-            key = segment_map[segment]
+progress = st.progress(0)
 
-            filename = key.split("/")[-1]
+try:
 
-            compressed_path = os.path.join(
-                temp_dir,
-                filename
-            )
+    temp_dir = tempfile.mkdtemp(
+        prefix="muria_twilight_"
+    )
 
-            raw_filename = filename.removesuffix(".bz2")
+    for index, segment in enumerate(EXPECTED_SEGMENTS):
 
-            raw_path = os.path.join(
-                temp_dir,
-                raw_filename
-            )
+        key = segment_keys[segment]
 
-            response = requests.get(
-                BUCKET + key,
-                timeout=180
-            )
+        url = BUCKET + key
 
-            response.raise_for_status()
+        file_name = os.path.basename(key)
 
-            with open(compressed_path, "wb") as file:
-                file.write(response.content)
+        compressed_path = os.path.join(
+            temp_dir,
+            file_name
+        )
 
-            with bz2.open(compressed_path, "rb") as source:
+        raw_name = file_name[:-4]
 
-                with open(raw_path, "wb") as target:
+        raw_path = os.path.join(
+            temp_dir,
+            raw_name
+        )
 
-                    while True:
+        download = requests.get(
+            url,
+            timeout=180
+        )
 
-                        chunk = source.read(1024 * 1024)
+        download.raise_for_status()
 
-                        if not chunk:
-                            break
+        with open(compressed_path, "wb") as file:
+            file.write(download.content)
 
-                        target.write(chunk)
+        with bz2.open(compressed_path, "rb") as source:
+            with open(raw_path, "wb") as target:
+                while True:
+                    chunk = source.read(1024 * 1024)
 
-            downloaded_files.append(raw_path)
+                    if not chunk:
+                        break
 
-            progress.progress((index + 1) / 10)
+                    target.write(chunk)
+
+        downloaded_files.append(raw_path)
+
+        progress.progress(
+            (index + 1) / len(EXPECTED_SEGMENTS)
+        )
+
+    st.success(
+        f"{len(downloaded_files)} segmen berhasil diunduh "
+        "dan didekompresi."
+    )
+
+except Exception as e:
+
+    st.error(f"Proses download gagal: {e}")
+    st.stop()
+
+
+# ==========================================================
+# 4. PEMROSESAN SATPY
+# ==========================================================
+
+st.header("4. Pemrosesan Satpy")
+
+try:
+
+    scene = Scene(
+        filenames=downloaded_files,
+        reader="ahi_hsd"
+    )
+
+    scene.load(["B13"])
+
+    dataset = scene["B13"]
+
+    area = dataset.attrs.get("area")
+
+    if area is None:
+        st.error("Metadata area tidak tersedia.")
+        st.stop()
+
+    full_values = np.asarray(
+        dataset.values,
+        dtype=np.float32
+    )
+
+    st.success("Pemrosesan Satpy berhasil.")
+
+except Exception as e:
+
+    st.error(f"Pemrosesan Satpy gagal: {e}")
+    st.stop()
+
+
+# ==========================================================
+# 5. INFORMASI HASIL
+# ==========================================================
+
+st.header("5. Informasi Hasil")
+
+height, width = full_values.shape
+
+valid_mask = np.isfinite(full_values)
+
+valid_count = int(valid_mask.sum())
+
+total_count = int(full_values.size)
+
+valid_percentage = (
+    valid_count / total_count * 100
+    if total_count else 0
+)
+
+if valid_count > 0:
+
+    minimum = float(np.nanmin(full_values))
+    maximum = float(np.nanmax(full_values))
+
+else:
+
+    minimum = float("nan")
+    maximum = float("nan")
+
+col1, col2, col3 = st.columns(3)
+
+col1.metric(
+    "Dimensi Asli",
+    f"{width:,} × {height:,}"
+)
+
+col2.metric(
+    "Piksel Valid",
+    f"{valid_percentage:.2f}%"
+)
+
+col3.metric(
+    "Jumlah Piksel Valid",
+    f"{valid_count:,}"
+)
+
+st.write(f"Minimum: {minimum:.2f} K")
+st.write(f"Maksimum: {maximum:.2f} K")
+
+
+# ==========================================================
+# 6. CITRA INFRAMERAH B13
+# ==========================================================
+
+st.header("6. Citra Inframerah B13")
+
+display_values = full_values[::4, ::4]
+
+fig, ax = plt.subplots(figsize=(10, 8))
+
+im = ax.imshow(
+    display_values,
+    cmap="inferno",
+    origin="upper"
+)
+
+ax.set_title("Himawari-9 B13 Brightness Temperature")
+ax.set_xlabel("Column")
+ax.set_ylabel("Row")
+
+plt.colorbar(
+    im,
+    ax=ax,
+    label="Brightness Temperature (K)"
+)
+
+st.pyplot(fig)
+plt.close(fig)
+
+
+# ==========================================================
+# 7. PETA VALIDITAS DATA
+# ==========================================================
+
+st.header("7. Peta Validitas Data")
+
+valid_display = valid_mask[::4, ::4]
+
+fig, ax = plt.subplots(figsize=(10, 8))
+
+ax.imshow(
+    valid_display,
+    cmap="gray",
+    origin="upper"
+)
+
+ax.set_title("B13 Valid Data Map")
+ax.set_xlabel("Column")
+ax.set_ylabel("Row")
+
+st.pyplot(fig)
+plt.close(fig)
+
+
+# ==========================================================
+# 8. METADATA GEOGRAFIS
+# ==========================================================
+
+st.header("8. Metadata Geografis")
+
+st.write(
+    f"Area ID: {getattr(area, 'area_id', 'Tidak tersedia')}"
+)
+
+st.write(
+    f"Deskripsi: {getattr(area, 'description', 'Tidak tersedia')}"
+)
+
+st.write(
+    f"Dimensi area: {area.shape}"
+)
+
+st.write(
+    f"Batas proyeksi: {area.area_extent}"
+)
+
+st.write(
+    f"Dimensi array: {full_values.shape}"
+)
+
+
+# ==========================================================
+# 9. MURIA GEOGRAPHIC ACCURACY TEST V4.2
+# ==========================================================
+
+st.header("9. 📍 Muria Geographic Accuracy Test V4.2")
+
+st.write("Koordinat referensi Gunung Muria:")
+
+st.write(f"Latitude: {MURIA_LAT}")
+st.write(f"Longitude: {MURIA_LON}")
+
+try:
+
+    # Pyresample mengembalikan COLUMN lalu ROW.
+
+    col_result, row_result = area.get_array_indices_from_lonlat(
+        np.array([MURIA_LON]),
+        np.array([MURIA_LAT])
+    )
+
+    col = int(np.asarray(col_result).ravel()[0])
+    row = int(np.asarray(row_result).ravel()[0])
+
+    st.subheader("9A. Hasil Konversi Koordinat")
+
+    st.write(f"Column: {col}")
+    st.write(f"Row: {row}")
+
+    inside = (
+        0 <= row < height
+        and 0 <= col < width
+    )
+
+    if not inside:
+
+        st.error(
+            "Koordinat Muria berada di luar batas array citra."
+        )
+
+    else:
 
         st.success(
-            f"{len(downloaded_files)} segmen berhasil diunduh."
+            "Koordinat Muria berada di dalam batas array citra."
         )
 
-        # ------------------------------------------
-        # PEMROSESAN SATPY
-        # ------------------------------------------
+        # Konversi ulang posisi piksel menjadi longitude/latitude.
+        # colrow2lonlat menerima COLUMN kemudian ROW.
 
-        st.markdown("## 3. Pemrosesan Satpy")
+        check_lon, check_lat = area.colrow2lonlat(
+            col,
+            row
+        )
 
-        with st.spinner(
-            "Satpy sedang memproses citra satelit..."
-        ):
+        check_lon = float(np.asarray(check_lon).item())
+        check_lat = float(np.asarray(check_lat).item())
 
-            scene = Scene(
-                filenames=downloaded_files,
-                reader="ahi_hsd"
+        coordinate_error = haversine(
+            MURIA_LON,
+            MURIA_LAT,
+            check_lon,
+            check_lat
+        )
+
+        st.subheader("9B. Pemeriksaan Koordinat Balik")
+
+        st.write(
+            f"Longitude hasil konversi: {check_lon:.6f}"
+        )
+
+        st.write(
+            f"Latitude hasil konversi: {check_lat:.6f}"
+        )
+
+        st.metric(
+            "Selisih Koordinat",
+            f"{coordinate_error:.2f} meter"
+        )
+
+        # Resolusi spasial lokal.
+        # Perhitungan hanya untuk perkiraan jarak antar pusat piksel.
+
+        pixel_width = float("nan")
+        pixel_height = float("nan")
+
+        if col + 1 < width:
+
+            next_lon, next_lat = area.colrow2lonlat(
+                col + 1,
+                row
             )
 
-            scene.load(["B13"])
+            pixel_width = haversine(
+                check_lon,
+                check_lat,
+                float(np.asarray(next_lon).item()),
+                float(np.asarray(next_lat).item())
+            )
 
-            dataset = scene["B13"]
+        if row + 1 < height:
 
-            area = dataset.attrs.get("area")
+            next_lon, next_lat = area.colrow2lonlat(
+                col,
+                row + 1
+            )
 
-            original_shape = dataset.shape
+            pixel_height = haversine(
+                check_lon,
+                check_lat,
+                float(np.asarray(next_lon).item()),
+                float(np.asarray(next_lat).item())
+            )
 
-            full_values = np.asarray(dataset.values)
+        st.subheader("9C. Perkiraan Resolusi Piksel")
 
-        st.success("Pemrosesan Satpy berhasil.")
-
-        # ------------------------------------------
-        # VISUALISASI
-        # ------------------------------------------
-
-        image_values = np.asarray(
-            full_values[::4, ::4],
-            dtype=np.float32
+        st.write(
+            f"Jarak antar kolom: {pixel_width:.2f} meter"
         )
 
-        valid = np.isfinite(image_values)
-
-        valid_values = image_values[valid]
-
-        if valid_values.size == 0:
-
-            st.error("Tidak ditemukan piksel valid.")
-
-            st.stop()
-
-        # ------------------------------------------
-        # INFORMASI HASIL
-        # ------------------------------------------
-
-        st.markdown("## 4. Informasi Hasil")
-
-        col1, col2 = st.columns(2)
-
-        col1.metric(
-            "Dimensi Asli",
-            f"{original_shape[0]:,} × {original_shape[1]:,}"
+        st.write(
+            f"Jarak antar baris: {pixel_height:.2f} meter"
         )
 
-        col2.metric(
-            "Resolusi Visualisasi",
-            f"{image_values.shape[0]:,} × "
-            f"{image_values.shape[1]:,}"
+        # Pemeriksaan piksel valid.
+
+        st.subheader("9D. Validitas Data Sekitar Muria")
+
+        radius = 10
+
+        r1 = max(0, row - radius)
+        r2 = min(height, row + radius + 1)
+
+        c1 = max(0, col - radius)
+        c2 = min(width, col + radius + 1)
+
+        neighborhood = full_values[r1:r2, c1:c2]
+
+        local_valid = np.isfinite(neighborhood)
+
+        local_valid_count = int(local_valid.sum())
+
+        local_total_count = int(neighborhood.size)
+
+        local_percentage = (
+            local_valid_count / local_total_count * 100
+            if local_total_count else 0
         )
 
-        col1, col2, col3 = st.columns(3)
-
-        col1.metric(
-            "Piksel Valid",
-            f"{valid.mean() * 100:.2f}%"
+        st.metric(
+            "Piksel Valid Sekitar",
+            f"{local_valid_count}/{local_total_count}"
         )
 
-        col2.metric(
-            "Minimum",
-            f"{np.min(valid_values):.2f} K"
+        st.metric(
+            "Persentase Valid Sekitar",
+            f"{local_percentage:.2f}%"
         )
 
-        col3.metric(
-            "Maksimum",
-            f"{np.max(valid_values):.2f} K"
+        if local_valid_count > 0:
+
+            median_bt = float(
+                np.nanmedian(neighborhood)
+            )
+
+            st.metric(
+                "Median Brightness Temperature",
+                f"{median_bt:.2f} K"
+            )
+
+        # Citra crop sekitar Muria.
+
+        st.subheader("9E. Citra Detail Sekitar Muria")
+
+        crop_radius = 150
+
+        cr1 = max(0, row - crop_radius)
+        cr2 = min(height, row + crop_radius + 1)
+
+        cc1 = max(0, col - crop_radius)
+        cc2 = min(width, col + crop_radius + 1)
+
+        crop = full_values[cr1:cr2, cc1:cc2]
+
+        fig, ax = plt.subplots(figsize=(8, 8))
+
+        crop_image = ax.imshow(
+            crop,
+            cmap="inferno",
+            origin="upper"
         )
 
-        # ------------------------------------------
-        # CITRA B13
-        # ------------------------------------------
-
-        st.markdown("## 5. Citra Inframerah B13")
-
-        vmin = np.percentile(valid_values, 2)
-        vmax = np.percentile(valid_values, 98)
-
-        masked = np.ma.masked_invalid(image_values)
-
-        fig, ax = plt.subplots(figsize=(10, 8))
-
-        im = ax.imshow(
-            masked,
-            cmap="gray_r",
-            vmin=vmin,
-            vmax=vmax,
-            interpolation="nearest"
+        ax.scatter(
+            col - cc1,
+            row - cr1,
+            color="lime",
+            marker="+",
+            s=180,
+            linewidths=2
         )
 
-        ax.set_title("Himawari-9 B13 Full Disk")
-        ax.set_xlabel("Kolom")
-        ax.set_ylabel("Baris")
+        ax.set_title(
+            "Muria Geographic Position — V4.2"
+        )
 
-        fig.colorbar(
-            im,
+        ax.set_xlabel("Column")
+        ax.set_ylabel("Row")
+
+        plt.colorbar(
+            crop_image,
             ax=ax,
             label="Brightness Temperature (K)"
         )
 
         st.pyplot(fig)
-
         plt.close(fig)
 
-        # ------------------------------------------
-        # PETA VALIDITAS
-        # ------------------------------------------
+        # Status konsistensi koordinat.
 
-        st.markdown("## 6. Peta Validitas Data")
+        st.subheader("9F. Status Pemeriksaan")
 
-        fig2, ax2 = plt.subplots(figsize=(10, 8))
+        if np.isfinite(pixel_width) and np.isfinite(pixel_height):
 
-        ax2.imshow(
-            valid,
-            cmap="gray",
-            interpolation="nearest"
-        )
+            pixel_limit = max(
+                pixel_width,
+                pixel_height
+            )
 
-        ax2.set_title("B13 Data Coverage")
+            if coordinate_error <= pixel_limit:
 
-        st.pyplot(fig2)
+                st.success(
+                    "Konsistensi koordinat lolos pemeriksaan "
+                    "dalam batas satu piksel."
+                )
 
-        plt.close(fig2)
+            else:
 
-        # ------------------------------------------
-        # METADATA GEOGRAFIS
-        # ------------------------------------------
-
-        st.markdown("## 7. Metadata Geografis")
-
-        if area is not None:
-
-            st.write("Area ID:", area.area_id)
-            st.write("Deskripsi:", area.description)
-            st.write("Dimensi area:", area.shape)
-
-            st.write("Batas proyeksi:")
-
-            st.code(str(area.area_extent))
+                st.warning(
+                    "Selisih koordinat lebih besar dari satu piksel."
+                )
 
         else:
 
-            st.warning("Metadata geografis tidak tersedia.")
+            st.warning(
+                "Resolusi lokal belum dapat dihitung secara lengkap."
+            )
 
-        # ------------------------------------------
-        # VALIDASI GEOGRAFIS MURIA
-        # ------------------------------------------
+        if local_percentage >= 90:
 
-        st.markdown("---")
-        st.markdown("## 8. 📍 Muria Geographic Validation")
+            st.success(
+                "Ketersediaan data lokal sangat baik."
+            )
 
-        st.write("Koordinat pengamatan Gunung Muria:")
+        elif local_percentage >= 50:
 
-        col1, col2 = st.columns(2)
-
-        col1.metric("Latitude", MURIA_LAT)
-        col2.metric("Longitude", MURIA_LON)
-
-        if area is None:
-
-            st.error(
-                "Validasi tidak dapat dilakukan karena "
-                "metadata area tidak tersedia."
+            st.warning(
+                "Ketersediaan data lokal sedang."
             )
 
         else:
 
-            try:
+            st.error(
+                "Ketersediaan data lokal rendah."
+            )
 
-                # Konversi koordinat ke indeks piksel
-                rows, cols = area.get_array_indices_from_lonlat(
-                    np.array([MURIA_LON]),
-                    np.array([MURIA_LAT])
-                )
-
-                row = int(np.asarray(rows).ravel()[0])
-                col = int(np.asarray(cols).ravel()[0])
-
-                st.write("Hasil konversi koordinat:")
-
-                col1, col2 = st.columns(2)
-
-                col1.metric("Row", row)
-                col2.metric("Column", col)
-
-                # Periksa batas array
-                inside = (
-                    0 <= row < full_values.shape[0]
-                    and 0 <= col < full_values.shape[1]
-                )
-
-                if not inside:
-
-                    st.error(
-                        "Koordinat berada di luar batas citra."
-                    )
-
-                else:
-
-                    pixel_value = full_values[row, col]
-
-                    if np.isfinite(pixel_value):
-
-                        st.success(
-                            "Piksel pada koordinat Muria memiliki data valid."
-                        )
-
-                        st.metric(
-                            "Brightness Temperature",
-                            f"{pixel_value:.2f} K"
-                        )
-
-                    else:
-
-                        st.warning(
-                            "Piksel tepat pada koordinat Muria "
-                            "tidak memiliki data valid."
-                        )
-
-                    # ----------------------------------
-                    # AREA SEKITAR MURIA
-                    # ----------------------------------
-
-                    st.markdown(
-                        "### 8A. Pemeriksaan Area Sekitar Muria"
-                    )
-
-                    radius = 10
-
-                    r1 = max(0, row - radius)
-                    r2 = min(full_values.shape[0], row + radius + 1)
-
-                    c1 = max(0, col - radius)
-                    c2 = min(full_values.shape[1], col + radius + 1)
-
-                    neighborhood = full_values[r1:r2, c1:c2]
-
-                    neighborhood_valid = neighborhood[
-                        np.isfinite(neighborhood)
-                    ]
-
-                    if neighborhood_valid.size > 0:
-
-                        st.metric(
-                            "Piksel Valid Sekitar",
-                            f"{neighborhood_valid.size} / "
-                            f"{neighborhood.size}"
-                        )
-
-                        st.metric(
-                            "Median Suhu B13 Sekitar",
-                            f"{np.median(neighborhood_valid):.2f} K"
-                        )
-
-                    else:
-
-                        st.warning(
-                            "Tidak ada piksel valid di area sekitar."
-                        )
-
-                    # ----------------------------------
-                    # TITIK MURIA PADA CITRA
-                    # ----------------------------------
-
-                    st.markdown(
-                        "### 8B. Posisi Muria pada Citra"
-                    )
-
-                    display_row = row // 4
-                    display_col = col // 4
-
-                    fig3, ax3 = plt.subplots(figsize=(10, 8))
-
-                    ax3.imshow(
-                        masked,
-                        cmap="gray_r",
-                        vmin=vmin,
-                        vmax=vmax,
-                        interpolation="nearest"
-                    )
-
-                    ax3.scatter(
-                        display_col,
-                        display_row,
-                        color="red",
-                        marker="+",
-                        s=180,
-                        linewidths=2,
-                        label="Koordinat Muria"
-                    )
-
-                    ax3.set_title(
-                        "Himawari-9 B13 — Muria Location"
-                    )
-
-                    ax3.set_xlabel("Kolom")
-                    ax3.set_ylabel("Baris")
-                    ax3.legend()
-
-                    st.pyplot(fig3)
-
-                    plt.close(fig3)
-
-                    st.info(
-                        "Titik merah menunjukkan posisi hasil "
-                        "konversi koordinat menggunakan metadata Satpy. "
-                        "Ketelitian geografis masih perlu diverifikasi."
-                    )
-
-            except Exception as geo_error:
-
-                st.error(
-                    "Validasi geografis gagal: "
-                    f"{type(geo_error).__name__}: {geo_error}"
-                )
-
-        # ------------------------------------------
-        # SELESAI
-        # ------------------------------------------
-
-        st.success(
-            "TAHAP PENGUMPULAN DAN PEMROSESAN SEGMEN SELESAI."
+        st.info(
+            "Catatan ilmiah: pemeriksaan ini menguji konsistensi "
+            "proyeksi dan indeks piksel. Hasilnya belum membuktikan "
+            "akurasi absolut terhadap titik geografis lapangan. "
+            "Brightness Temperature B13 juga bukan suhu udara "
+            "di Gunung Muria."
         )
 
-except Exception as error:
+except Exception as e:
 
     st.error(
-        f"Proses gagal: {type(error).__name__}: {error}"
+        f"Geographic validation error: {e}"
     )
 
+
+# ==========================================================
+# 10. RINGKASAN
+# ==========================================================
+
+st.divider()
+
+st.success(
+    "TAHAP PENGUMPULAN DAN PEMROSESAN SEGMEN SELESAI."
+)
+
 st.caption(
-    "MURIA TWILIGHT WATCH | NOAA Himawari-9 | V4.1"
+    "MURIA TWILIGHT WATCH V4.2 | NOAA Himawari-9 | "
+    "B13 | Geographic Accuracy Test"
 )
