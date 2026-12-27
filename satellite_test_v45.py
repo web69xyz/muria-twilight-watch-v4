@@ -234,7 +234,17 @@ except Exception as error:
     st.stop()
 
 st.header("5. Pemeriksaan Parameter")
-checks = {
+st.subheader("Identitas Satelit dari Header HSD")
+
+st.write(
+    "Nama satelit asli:",
+    repr(navigation["satellite"])
+)
+
+st.write(
+    "Area pengamatan:",
+    repr(navigation["area"])
+)checks = {
     "Satelit Himawari-9": (
         "Himawari-9" in navigation["satellite"]
     ),
