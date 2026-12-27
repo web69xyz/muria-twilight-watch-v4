@@ -473,19 +473,15 @@ def download_hsd(key):
 # ============================================================
 
 def create_transformers(nav):
-
-    # HSD menggunakan normalized geostationary projection.
-    # Rs adalah jarak dari pusat Bumi ke satelit virtual.
-    # PROJ membutuhkan tinggi satelit di atas ellipsoid.
+def create_transformers(nav):
 
     satellite_height = (
         nav["rs"] - nav["req"]
     )
 
     if satellite_height <= 0:
-
         raise ValueError(
-            "Tinggi satelit hasil pembacaan tidak valid."
+            "Tinggi satelit tidak valid."
         )
 
     geos = CRS.from_proj4(
@@ -496,21 +492,30 @@ def create_transformers(nav):
         f"+lon_0={nav['sub_lon']} "
         f"+sweep=y "
         f"+units=m "
-        f"+no_defs"
+        f"+no_defs "
+        f"+type=crs"
     )
 
-    geographic = CRS.from_epsg(4326)
+    geographic = CRS.from_proj4(
+        f"+proj=longlat "
+        f"+a={nav['req']} "
+        f"+b={nav['rpol']} "
+        f"+no_defs "
+        f"+type=crs"
+    )
 
     forward = Transformer.from_crs(
         geographic,
         geos,
-        always_xy=True
+        always_xy=True,
+        allow_ballpark=True
     )
 
     inverse = Transformer.from_crs(
         geos,
         geographic,
-        always_xy=True
+        always_xy=True,
+        allow_ballpark=True
     )
 
     return forward, inverse, satellite_height
