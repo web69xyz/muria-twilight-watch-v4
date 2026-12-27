@@ -1,93 +1,224 @@
 import streamlit as st
 import requests
 import bz2
-import tempfile
-import os
-import xml.etree.ElementTree as ET
 import struct
+import re
 import pandas as pd
+
 from datetime import datetime, timezone
 
+
+# ============================================================
+# MURIA TWILIGHT WATCH
+# V4.5.1 - HSD HEADER VALIDATION
+# ============================================================
+
 st.set_page_config(
-    page_title="Muria Twilight Watch V4.5",
+    page_title="Muria Twilight Watch V4.5.1",
     page_icon="🛰️",
     layout="wide"
 )
 
-st.title("MURIA TWILIGHT WATCH")
-st.subheader("V4.5 - Independent Navigation Validation")
+st.title("🛰️ MURIA TWILIGHT WATCH")
+st.subheader("V4.5.1 - HSD Header Validation")
+
 st.write(
-    "Membaca parameter navigasi asli dari header "
-    "Himawari Standard Data (HSD)."
+    "Pemeriksaan identitas satelit dan parameter "
+    "navigasi asli dari Himawari Standard Data."
 )
 
-BUCKET = "https://noaa-himawari9.s3.amazonaws.com/"
-SEGMENTS = [f"S{i:02d}10" for i in range(1, 11)]
-MURIA_LAT = -6.66890
+st.info(
+    "Versi ini berfokus pada validasi header HSD. "
+    "Belum mengukur akurasi geolokasi absolut."
+)
+
+
+# ============================================================
+# KONFIGURASI
+# ============================================================
+
+NOAA_URL = "https://noaa-himawari9.s3.amazonaws.com/"
+
+SATELLITE = "Himawari-9"
+BAND = "B13"
+AREA = "FLDK"
+
+MURIA_LAT = -6.6689
 MURIA_LON = 110.90442
 
 
-def read_hsd_navigation(path):
-    with open(path, "rb") as file:
-        basic = file.read(282)
-        if len(basic) != 282:
-            raise ValueError("Header dasar tidak lengkap.")
+# ============================================================
+# PEMBACAAN HEADER HSD
+# ============================================================
 
-        byte_order_flag = basic[5]
-        if byte_order_flag == 0:
-            endian = "<"
-            endian_name = "Little Endian"
-        elif byte_order_flag == 1:
-            endian = ">"
-            endian_name = "Big Endian"
-        else:
-            raise ValueError("Byte order HSD tidak dikenal.")
+def read_exact(response, length):
+    data = response.read(length)
+
+    if len(data) != length:
+        raise ValueError(
+            f"Header tidak lengkap. "
+            f"Dibutuhkan {length} byte, "
+            f"diterima {len(data)} byte."
+        )
+
+    return data
+
+
+def read_hsd_navigation(path):
+
+    with open(path, "rb") as file:
+
+        # ----------------------------------------------------
+        # BLOCK 1 - BASIC INFORMATION
+        # ----------------------------------------------------
+
+        basic = read_exact(file, 282)
 
         if basic[0] != 1:
-            raise ValueError("Blok informasi dasar tidak valid.")
+            raise ValueError(
+                "Header block pertama bukan block #1."
+            )
 
-        basic_length = struct.unpack(endian + "H", basic[1:3])[0]
-        if basic_length != 282:
-            raise ValueError("Panjang blok dasar tidak sesuai.")
+        byte_order = basic[5]
 
-        satellite = basic[7:23].decode(
-            "ascii", errors="replace"
-        ).strip()
-        observation_area = basic[39:43].decode(
-            "ascii", errors="replace"
-        ).strip()
+        if byte_order == 0:
+            endian = "<"
+            endian_name = "Little Endian"
 
-        data_block = file.read(50)
-        if len(data_block) != 50:
-            raise ValueError("Blok informasi data tidak lengkap.")
+        elif byte_order == 1:
+            endian = ">"
+            endian_name = "Big Endian"
+
+        else:
+            raise ValueError(
+                f"Byte order tidak dikenal: {byte_order}"
+            )
+
+        basic_length = struct.unpack(
+            endian + "H",
+            basic[1:3]
+        )[0]
+
+        total_blocks = struct.unpack(
+            endian + "H",
+            basic[3:5]
+        )[0]
+
+        # POSISI BYTE SESUAI DOKUMENTASI JMA
+        satellite = basic[6:22].decode(
+            "ascii",
+            errors="replace"
+        ).strip(" \x00")
+
+        processing_center = basic[22:38].decode(
+            "ascii",
+            errors="replace"
+        ).strip(" \x00")
+
+        area = basic[38:42].decode(
+            "ascii",
+            errors="replace"
+        ).strip(" \x00")
+
+        observation_timeline = struct.unpack(
+            endian + "H",
+            basic[42:44]
+        )[0]
+
+        total_header_length = struct.unpack(
+            endian + "I",
+            basic[226:230]
+        )[0]
+
+        # ----------------------------------------------------
+        # BLOCK 2 - DATA INFORMATION
+        # ----------------------------------------------------
+
+        data_block = read_exact(file, 50)
+
         if data_block[0] != 2:
-            raise ValueError("Blok informasi data tidak valid.")
+            raise ValueError(
+                "Header block kedua bukan block #2."
+            )
 
-        columns = struct.unpack(endian + "H", data_block[5:7])[0]
-        lines = struct.unpack(endian + "H", data_block[7:9])[0]
+        data_length = struct.unpack(
+            endian + "H",
+            data_block[1:3]
+        )[0]
 
-        projection = file.read(127)
-        if len(projection) != 127:
-            raise ValueError("Blok proyeksi tidak lengkap.")
+        bits_per_pixel = struct.unpack(
+            endian + "H",
+            data_block[3:5]
+        )[0]
+
+        columns = struct.unpack(
+            endian + "H",
+            data_block[5:7]
+        )[0]
+
+        lines = struct.unpack(
+            endian + "H",
+            data_block[7:9]
+        )[0]
+
+        compression_flag = data_block[9]
+
+        # ----------------------------------------------------
+        # BLOCK 3 - PROJECTION INFORMATION
+        # ----------------------------------------------------
+
+        projection = read_exact(file, 127)
+
         if projection[0] != 3:
-            raise ValueError("Blok proyeksi tidak valid.")
+            raise ValueError(
+                "Header block ketiga bukan block #3."
+            )
 
-        block_length = struct.unpack(endian + "H", projection[1:3])[0]
-        sub_lon = struct.unpack(endian + "d", projection[3:11])[0]
-        cfac = struct.unpack(endian + "i", projection[11:15])[0]
-        lfac = struct.unpack(endian + "i", projection[15:19])[0]
-        coff = struct.unpack(endian + "f", projection[19:23])[0]
-        loff = struct.unpack(endian + "f", projection[23:27])[0]
+        projection_length = struct.unpack(
+            endian + "H",
+            projection[1:3]
+        )[0]
 
-        if block_length != 127:
-            raise ValueError("Panjang blok proyeksi tidak sesuai.")
+        sub_lon = struct.unpack(
+            endian + "d",
+            projection[3:11]
+        )[0]
+
+        cfac = struct.unpack(
+            endian + "i",
+            projection[11:15]
+        )[0]
+
+        lfac = struct.unpack(
+            endian + "i",
+            projection[15:19]
+        )[0]
+
+        coff = struct.unpack(
+            endian + "f",
+            projection[19:23]
+        )[0]
+
+        loff = struct.unpack(
+            endian + "f",
+            projection[23:27]
+        )[0]
 
         return {
             "satellite": satellite,
-            "area": observation_area,
+            "processing_center": processing_center,
+            "area": area,
             "byte_order": endian_name,
+            "total_blocks": total_blocks,
+            "basic_length": basic_length,
+            "data_length": data_length,
+            "projection_length": projection_length,
+            "total_header_length": total_header_length,
+            "observation_timeline": observation_timeline,
+            "bits_per_pixel": bits_per_pixel,
             "columns": columns,
             "lines": lines,
+            "compression_flag": compression_flag,
             "sub_lon": sub_lon,
             "cfac": cfac,
             "lfac": lfac,
@@ -96,189 +227,432 @@ def read_hsd_navigation(path):
         }
 
 
+# ============================================================
+# DOWNLOAD DATA DARI NOAA S3
+# ============================================================
+
+def get_noaa_segments(date_utc, time_utc):
+
+    year = date_utc.year
+    month = date_utc.month
+    day = date_utc.day
+
+    hour = time_utc.strftime("%H%M")
+
+    prefix = (
+        f"AHI-L1b-FLDK/"
+        f"{year:04d}/{month:02d}/{day:02d}/"
+        f"{hour}/"
+    )
+
+    response = requests.get(
+        NOAA_URL,
+        params={
+            "list-type": "2",
+            "prefix": prefix
+        },
+        timeout=60
+    )
+
+    response.raise_for_status()
+
+    from xml.etree import ElementTree
+
+    root = ElementTree.fromstring(response.content)
+
+    namespace = {
+        "s3": "http://s3.amazonaws.com/doc/2006-03-01/"
+    }
+
+    keys = []
+
+    for item in root.findall(".//s3:Contents", namespace):
+
+        key = item.findtext("s3:Key", namespaces=namespace)
+
+        if key:
+            if (
+                "_B13_FLDK_R20_S" in key
+                and key.endswith(".DAT.bz2")
+            ):
+                keys.append(key)
+
+    return sorted(keys)
+
+
+# ============================================================
+# DOWNLOAD DAN DEKOMPRESI HEADER
+# ============================================================
+
+def download_header(key):
+
+    url = NOAA_URL + key
+
+    response = requests.get(
+        url,
+        timeout=120
+    )
+
+    response.raise_for_status()
+
+    decompressed = bz2.decompress(
+        response.content
+    )
+
+    import tempfile
+
+    temp_file = tempfile.NamedTemporaryFile(
+        suffix=".DAT",
+        delete=False
+    )
+
+    temp_file.write(decompressed)
+    temp_file.close()
+
+    return temp_file.name
+
+
+# ============================================================
+# INPUT WAKTU OBSERVASI
+# ============================================================
+
 st.header("1. Waktu Pengamatan")
+
 col1, col2 = st.columns(2)
 
 with col1:
-    selected_date = st.date_input(
+    observation_date = st.date_input(
         "Tanggal UTC",
         value=datetime(2026, 12, 27).date()
     )
 
 with col2:
-    selected_time = st.time_input(
+    observation_time = st.time_input(
         "Waktu UTC",
-        value=datetime.strptime("16:30", "%H:%M").time()
+        value=datetime.strptime(
+            "16:30",
+            "%H:%M"
+        ).time()
     )
 
-observation = datetime.combine(
-    selected_date, selected_time
+observation_datetime = datetime.combine(
+    observation_date,
+    observation_time
 ).replace(tzinfo=timezone.utc)
 
-prefix = (
-    "AHI-L1b-FLDK/"
-    + observation.strftime("%Y/%m/%d/%H%M/")
-)
-st.info(f"Pengamatan UTC: {observation:%Y-%m-%d %H:%M}")
-
-st.header("2. Koneksi NOAA")
-if not st.button("BACA HEADER NAVIGASI HSD", type="primary"):
-    st.stop()
-
-session = requests.Session()
-
-try:
-    response = session.get(
-        BUCKET,
-        params={"list-type": "2", "prefix": prefix},
-        timeout=60
+st.write(
+    "Waktu pengamatan UTC:",
+    observation_datetime.strftime(
+        "%Y-%m-%d %H:%M UTC"
     )
-    response.raise_for_status()
-    root = ET.fromstring(response.content)
-    namespace = {
-        "s3": "http://s3.amazonaws.com/doc/2006-03-01/"
-    }
+)
 
-    keys = [
-        item.text
-        for item in root.findall(".//s3:Contents/s3:Key", namespace)
-        if item.text
-    ]
 
-    segment_keys = {}
-    for segment in SEGMENTS:
-        matches = [
-            key for key in keys
-            if f"_B13_FLDK_R20_{segment}.DAT.bz2" in key
+# ============================================================
+# EKSEKUSI
+# ============================================================
+
+if st.button(
+    "JALANKAN PEMERIKSAAN HSD",
+    type="primary",
+    use_container_width=True
+):
+
+    try:
+
+        # ----------------------------------------------------
+        # STEP 1
+        # ----------------------------------------------------
+
+        st.header("2. Koneksi NOAA")
+
+        with st.spinner(
+            "Menghubungkan ke NOAA..."
+        ):
+
+            segments = get_noaa_segments(
+                observation_date,
+                observation_time
+            )
+
+        st.write(
+            f"Segmen B13 ditemukan: "
+            f"{len(segments)}/10"
+        )
+
+        if len(segments) == 0:
+            st.error(
+                "Tidak ditemukan data B13 "
+                "pada waktu pengamatan tersebut."
+            )
+            st.stop()
+
+        if len(segments) != 10:
+            st.warning(
+                "Jumlah segmen tidak lengkap. "
+                "Pemeriksaan header tetap dapat dilanjutkan "
+                "menggunakan segmen yang tersedia."
+            )
+
+        # ----------------------------------------------------
+        # STEP 2
+        # ----------------------------------------------------
+
+        st.header("3. Download Header HSD")
+
+        first_segment = segments[0]
+
+        st.write(
+            "File yang digunakan:",
+            first_segment.split("/")[-1]
+        )
+
+        with st.spinner(
+            "Mengunduh dan membuka file HSD..."
+        ):
+
+            local_file = download_header(
+                first_segment
+            )
+
+        st.success(
+            "Download dan dekompresi berhasil."
+        )
+
+        # ----------------------------------------------------
+        # STEP 3
+        # ----------------------------------------------------
+
+        st.header("4. Pembacaan Parameter Navigasi")
+
+        with st.spinner(
+            "Membaca header HSD..."
+        ):
+
+            navigation = read_hsd_navigation(
+                local_file
+            )
+
+        st.success(
+            "Header navigasi berhasil dibaca."
+        )
+
+        # ----------------------------------------------------
+        # STEP 4
+        # ----------------------------------------------------
+
+        st.header("5. Identitas Satelit")
+
+        st.write(
+            "Nama satelit asli:",
+            repr(navigation["satellite"])
+        )
+
+        st.write(
+            "Pusat pemrosesan:",
+            repr(navigation["processing_center"])
+        )
+
+        st.write(
+            "Area pengamatan:",
+            repr(navigation["area"])
+        )
+
+        st.write(
+            "Byte order:",
+            navigation["byte_order"]
+        )
+
+        # ----------------------------------------------------
+        # STEP 5
+        # ----------------------------------------------------
+
+        st.header("6. Parameter Header")
+
+        parameter_data = [
+            ["Nama satelit", navigation["satellite"]],
+            ["Pusat pemrosesan", navigation["processing_center"]],
+            ["Area pengamatan", navigation["area"]],
+            ["Byte order", navigation["byte_order"]],
+            ["Jumlah header block", navigation["total_blocks"]],
+            ["Panjang basic block", navigation["basic_length"]],
+            ["Panjang data block", navigation["data_length"]],
+            ["Panjang projection block", navigation["projection_length"]],
+            ["Total panjang header", navigation["total_header_length"]],
+            ["Waktu observasi", navigation["observation_timeline"]],
+            ["Bit per pixel", navigation["bits_per_pixel"]],
+            ["Jumlah kolom", navigation["columns"]],
+            ["Jumlah baris", navigation["lines"]],
+            ["Compression flag", navigation["compression_flag"]],
+            ["Longitude satelit", navigation["sub_lon"]],
+            ["CFAC", navigation["cfac"]],
+            ["LFAC", navigation["lfac"]],
+            ["COFF", navigation["coff"]],
+            ["LOFF", navigation["loff"]]
         ]
-        if matches:
-            segment_keys[segment] = matches[0]
 
-    st.write(f"Segmen ditemukan: {len(segment_keys)}/10")
-    if not segment_keys:
-        st.error("Tidak ditemukan file B13.")
-        st.stop()
+        parameter_df = pd.DataFrame(
+            parameter_data,
+            columns=["Parameter", "Nilai"]
+        )
 
-except Exception as error:
-    st.error("Koneksi NOAA gagal.")
-    st.exception(error)
-    st.stop()
+        st.dataframe(
+            parameter_df,
+            use_container_width=True,
+            hide_index=True
+        )
 
-st.header("3. Download Header HSD")
-temp_dir = tempfile.mkdtemp(prefix="muria_v45_")
-first_segment = SEGMENTS[0]
+        # ----------------------------------------------------
+        # STEP 6
+        # ----------------------------------------------------
 
-if first_segment not in segment_keys:
-    st.error("Segmen pertama S0110 tidak ditemukan.")
-    st.stop()
+        st.header("7. Pemeriksaan Parameter")
 
-key = segment_keys[first_segment]
-compressed_path = os.path.join(temp_dir, "segment.bz2")
-raw_path = os.path.join(temp_dir, "segment.DAT")
+        checks = {
 
-try:
-    with session.get(
-        BUCKET + key,
-        stream=True,
-        timeout=(20, 180)
-    ) as response:
-        response.raise_for_status()
-        with open(compressed_path, "wb") as output:
-            for chunk in response.iter_content(
-                chunk_size=1024 * 1024
-            ):
-                if chunk:
-                    output.write(chunk)
+            "Nama satelit Himawari-9":
+                navigation["satellite"].strip().lower()
+                == "himawari-9",
 
-    with bz2.open(compressed_path, "rb") as source:
-        with open(raw_path, "wb") as target:
-            while True:
-                chunk = source.read(1024 * 1024)
-                if not chunk:
-                    break
-                target.write(chunk)
+            "Longitude satelit":
+                abs(
+                    navigation["sub_lon"] - 140.7
+                ) < 0.01,
 
-    st.success("File segmen S0110 berhasil diunduh.")
+            "CFAC tersedia":
+                navigation["cfac"] != 0,
 
-except Exception as error:
-    st.error("Download atau dekompresi gagal.")
-    st.exception(error)
-    st.stop()
+            "LFAC tersedia":
+                navigation["lfac"] != 0,
 
-st.header("4. Pembacaan Parameter Navigasi")
-try:
-    navigation = read_hsd_navigation(raw_path)
-    st.success("Header navigasi HSD berhasil dibaca.")
+            "COFF tersedia":
+                navigation["coff"] != 0,
 
-    table = pd.DataFrame([
-        {"Parameter": "Satelit", "Nilai": navigation["satellite"]},
-        {"Parameter": "Area", "Nilai": navigation["area"]},
-        {"Parameter": "Byte Order", "Nilai": navigation["byte_order"]},
-        {"Parameter": "Columns", "Nilai": navigation["columns"]},
-        {"Parameter": "Lines", "Nilai": navigation["lines"]},
-        {
-            "Parameter": "Sub-satellite longitude",
-            "Nilai": navigation["sub_lon"]
-        },
-        {"Parameter": "CFAC", "Nilai": navigation["cfac"]},
-        {"Parameter": "LFAC", "Nilai": navigation["lfac"]},
-        {"Parameter": "COFF", "Nilai": navigation["coff"]},
-        {"Parameter": "LOFF", "Nilai": navigation["loff"]}
-    ])
+            "LOFF tersedia":
+                navigation["loff"] != 0,
 
-    st.dataframe(table, width="stretch", hide_index=True)
+            "Basic block valid":
+                navigation["basic_length"] == 282,
 
-except Exception as error:
-    st.error("Pembacaan header HSD gagal.")
-    st.exception(error)
-    st.stop()
+            "Data block valid":
+                navigation["data_length"] == 50,
 
-st.header("5. Pemeriksaan Parameter")
-st.subheader("Identitas Satelit dari Header HSD")
+            "Projection block valid":
+                navigation["projection_length"] == 127,
 
-st.write(
-    "Nama satelit asli:",
-    repr(navigation["satellite"])
-)
+            "Dimensi data tersedia":
+                navigation["columns"] > 0
+                and navigation["lines"] > 0
+        }
 
-st.write(
-    "Area pengamatan:",
-    repr(navigation["area"])
-)checks = {
-    "Satelit Himawari-9": (
-        "Himawari-9" in navigation["satellite"]
-    ),
-    "Longitude satelit": (
-        abs(navigation["sub_lon"] - 140.7) < 0.01
-    ),
-    "CFAC tersedia": navigation["cfac"] != 0,
-    "LFAC tersedia": navigation["lfac"] != 0,
-    "COFF tersedia": navigation["coff"] != 0,
-    "LOFF tersedia": navigation["loff"] != 0
-}
+        check_df = pd.DataFrame(
+            [
+                {
+                    "Pemeriksaan": name,
+                    "Status": (
+                        "OK" if result
+                        else "PERLU PEMERIKSAAN"
+                    )
+                }
+                for name, result in checks.items()
+            ]
+        )
 
-for name, passed in checks.items():
-    if passed:
-        st.success(name + ": OK")
-    else:
-        st.warning(name + ": Perlu pemeriksaan")
+        st.dataframe(
+            check_df,
+            use_container_width=True,
+            hide_index=True
+        )
 
-if all(checks.values()):
-    st.success("PEMERIKSAAN HEADER NAVIGASI SELESAI.")
-else:
-    st.warning("Sebagian parameter belum memenuhi pemeriksaan.")
+        passed = sum(checks.values())
+        total = len(checks)
 
-st.info(
-    "Tahap ini memverifikasi parameter navigasi "
-    "yang tersimpan dalam header HSD. "
-    "Belum merupakan pengukuran akurasi geolokasi absolut."
-)
+        st.metric(
+            "Pemeriksaan berhasil",
+            f"{passed}/{total}"
+        )
 
-try:
-    os.remove(compressed_path)
-    os.remove(raw_path)
-    os.rmdir(temp_dir)
-except OSError:
-    pass
+        if passed == total:
 
-st.caption("MURIA TWILIGHT WATCH V4.5 | HSD Navigation Reader")
+            st.success(
+                "Seluruh pemeriksaan header berhasil."
+            )
+
+        else:
+
+            st.warning(
+                "Masih terdapat parameter yang "
+                "memerlukan pemeriksaan."
+            )
+
+        # ----------------------------------------------------
+        # STEP 7
+        # ----------------------------------------------------
+
+        st.header("8. Referensi Lokasi Gunung Muria")
+
+        st.write(
+            "Latitude:",
+            MURIA_LAT
+        )
+
+        st.write(
+            "Longitude:",
+            MURIA_LON
+        )
+
+        st.info(
+            "Koordinat ini merupakan titik referensi "
+            "Gunung Muria. Versi ini belum menghitung "
+            "posisi piksel Muria dari navigasi HSD."
+        )
+
+        # ----------------------------------------------------
+        # STEP 8
+        # ----------------------------------------------------
+
+        st.header("9. Status Validasi")
+
+        st.write(
+            "Pembacaan header HSD: BERHASIL"
+        )
+
+        st.write(
+            "Pemeriksaan parameter navigasi:",
+            f"{passed}/{total}"
+        )
+
+        st.warning(
+            """
+            CATATAN ILMIAH:
+
+            Keberhasilan membaca header tidak otomatis
+            membuktikan akurasi geolokasi.
+
+            Perbandingan parameter HSD dengan Satpy
+            juga belum menjadi pengujian independen
+            terhadap posisi geografis absolut.
+
+            Tahap berikutnya membutuhkan perhitungan
+            navigasi piksel dan pembanding geografis
+            eksternal seperti landmark atau garis pantai.
+            """
+        )
+
+        st.caption(
+            "MURIA TWILIGHT WATCH V4.5.1 | "
+            "HSD Header Validation"
+        )
+
+    except Exception as error:
+
+        st.error(
+            "Terjadi kesalahan saat pemeriksaan."
+        )
+
+        st.exception(error)
+
+        st.info(
+            "Catat pesan kesalahan ini untuk "
+            "perbaikan versi berikutnya."
+        )
