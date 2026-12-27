@@ -56,12 +56,20 @@ if st.button("UJI DECODER HIMAWARI-9", type="primary"):
 
             response.raise_for_status()
 
-            with tempfile.NamedTemporaryFile(
-                suffix=".DAT.bz2",
-                delete=False
-            ) as file:
-                file.write(response.content)
-                temp_file = file.name
+            import tempfile
+import os
+
+temp_dir = tempfile.mkdtemp()
+
+original_filename = FILE_KEY.split("/")[-1]
+
+temp_file = os.path.join(
+    temp_dir,
+    original_filename
+)
+
+with open(temp_file, "wb") as file:
+    file.write(response.content)
 
             st.success("File sampel berhasil diunduh.")
 
