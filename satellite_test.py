@@ -1,176 +1,132 @@
 import streamlit as st
 import requests
+import bz2
 import tempfile
 import os
-import bz2
-import traceback
-
+import numpy as np
 from satpy import Scene
 
 st.set_page_config(
-    page_title="Muria Twilight Watch V4",
+    page_title="Muria Twilight Watch",
     page_icon="🛰️",
     layout="wide"
 )
 
 st.title("🛰️ MURIA TWILIGHT WATCH")
-st.subheader("V4.0 — Himawari-9 Satellite Decoder")
+st.subheader("V4.0 — Pemeriksaan Cakupan Geografis")
+st.write("Pemeriksaan posisi segmen Himawari-9 terhadap wilayah Gunung Muria.")
 
-st.info(
-    "Pengujian pembacaan data asli NOAA "
-    "Himawari-9 menggunakan Satpy."
-)
+# Koordinat referensi Gunung Muria
+MURIA_LAT = -6.66890
+MURIA_LON = 110.90442
 
-FILE_KEY = (
-    "AHI-L1b-FLDK/2026/12/27/1630/"
-    "HS_H09_20261227_1630_B13_FLDK_R20_"
-    "S0910.DAT.bz2"
-)
+st.markdown("### 1. Koordinat Referensi")
+st.write(f"Latitude: {MURIA_LAT}")
+st.write(f"Longitude: {MURIA_LON}")
 
-FILE_URL = (
+# File sampel yang sebelumnya berhasil dibaca
+file_url = (
     "https://noaa-himawari9.s3.amazonaws.com/"
-    + FILE_KEY
+    "AHI-L1b-FLDK/2026/12/27/1630/"
+    "HS_H09_20261227_1630_B13_FLDK_R20_S0910.DAT.bz2"
 )
 
-st.write("### 1. Pemeriksaan Satpy")
+try:
+    with st.spinner("Mengunduh data NOAA..."):
+        response = requests.get(file_url, timeout=120)
+        response.raise_for_status()
 
-st.success(
-    f"Satpy berhasil dimuat. Versi: "
-    f"{__import__('satpy').__version__}"
-)
+    raw_data = bz2.decompress(response.content)
 
-if st.button("JALANKAN DECODER HIMAWARI-9", type="primary"):
+    filename = (
+        "HS_H09_20261227_1630_B13_FLDK_R20_S0910.DAT"
+    )
 
-    temp_dir = tempfile.mkdtemp()
+    with tempfile.TemporaryDirectory() as temp_dir:
+        file_path = os.path.join(temp_dir, filename)
 
-    try:
+        with open(file_path, "wb") as f:
+            f.write(raw_data)
 
-        with st.spinner("Mengunduh data NOAA..."):
+        st.success("Data berhasil diunduh dan didekompresi.")
 
-            response = requests.get(
-                FILE_URL,
-                timeout=90
-            )
-
-            response.raise_for_status()
-
-            compressed_data = response.content
-
-        st.success("Download berhasil.")
-
-        st.write(
-            "Ukuran terkompresi:",
-            round(len(compressed_data) / 1048576, 2),
-            "MB"
+        scene = Scene(
+            filenames=[file_path],
+            reader="ahi_hsd"
         )
 
-        with st.spinner("Mendekompresi file BZ2..."):
-
-            raw_data = bz2.decompress(compressed_data)
-
-        st.success("Dekompresi berhasil.")
-
-        original_name = FILE_KEY.split("/")[-1]
-
-        uncompressed_name = original_name.removesuffix(".bz2")
-
-        temp_file = os.path.join(
-            temp_dir,
-            uncompressed_name
-        )
-
-        with open(temp_file, "wb") as file:
-            file.write(raw_data)
-
-        st.write(
-            "Ukuran data mentah:",
-            round(len(raw_data) / 1048576, 2),
-            "MB"
-        )
-
-        st.write("### 2. Membaca data dengan Satpy")
-
-        with st.spinner("Satpy sedang membaca metadata HSD..."):
-
-            scene = Scene(
-                filenames=[temp_file],
-                reader="ahi_hsd"
-            )
-
-        st.success("Reader AHI HSD berhasil mengenali file.")
-
-        available = scene.available_dataset_names()
-
-        st.write("Dataset yang dikenali Satpy:")
-
-        st.write([str(item) for item in available])
-
-        st.write("### 3. Memuat kanal inframerah B13")
-
-        with st.spinner("Memuat data kanal 10.4 mikrometer..."):
-
-            scene.load([10.4])
-
+        scene.load([10.4])
         dataset = scene[10.4]
 
-        st.success("Kanal B13 berhasil dibaca!")
+        st.markdown("### 2. Informasi Dataset")
 
-        st.write("### 4. Informasi data")
-
-        col1, col2 = st.columns(2)
-
-        col1.metric(
-            "Jumlah baris",
-            dataset.shape[0]
-        )
-
-        col2.metric(
-            "Jumlah kolom",
-            dataset.shape[1]
-        )
-
+        st.write("Dimensi:", dataset.shape)
         st.write("Tipe data:", str(dataset.dtype))
 
-        st.write("Metadata:")
+        area = dataset.attrs.get("area")
 
-        st.write({
-            "Platform": str(
-                dataset.attrs.get("platform_name")
-            ),
-            "Sensor": str(
-                dataset.attrs.get("sensor")
-            ),
-            "Waktu awal": str(
-                dataset.attrs.get("start_time")
-            ),
-            "Waktu akhir": str(
-                dataset.attrs.get("end_time")
-            ),
-            "Area": str(
-                dataset.attrs.get("area")
+        if area is None:
+            st.error("Metadata area tidak ditemukan.")
+        else:
+            st.write("Nama area:", area.area_id)
+            st.write("Deskripsi:", area.description)
+            st.write("Ukuran area:", area.shape)
+            st.write("Batas proyeksi:", area.area_extent)
+
+            st.markdown("### 3. Pemeriksaan Koordinat Muria")
+
+            try:
+                x, y = area.get_xy_from_lonlat(
+                    MURIA_LON,
+                    MURIA_LAT
+                )
+
+                st.write(f"Posisi X: {x}")
+                st.write(f"Posisi Y: {y}")
+
+                height, width = area.shape
+
+                if (
+                    np.isfinite(x)
+                    and np.isfinite(y)
+                    and 0 <= x < width
+                    and 0 <= y < height
+                ):
+                    st.success(
+                        "Koordinat Muria berada dalam batas area segmen."
+                    )
+                else:
+                    st.warning(
+                        "Koordinat Muria berada di luar batas area segmen."
+                    )
+
+            except Exception as e:
+                st.error(f"Gagal menghitung koordinat: {e}")
+
+        st.markdown("### 4. Pemeriksaan Nilai Data")
+
+        values = np.asarray(dataset.values)
+
+        valid = np.isfinite(values)
+
+        st.write("Jumlah piksel:", values.size)
+        st.write("Piksel valid:", int(valid.sum()))
+        st.write("Piksel tidak valid:", int((~valid).sum()))
+
+        if valid.any():
+            st.write(
+                "Nilai minimum:",
+                float(np.nanmin(values))
             )
-        })
+            st.write(
+                "Nilai maksimum:",
+                float(np.nanmax(values))
+            )
 
-        st.success(
-            "PENGUJIAN DECODER BERHASIL. "
-            "Data belum dipetakan ke wilayah Muria."
-        )
+        st.success("PEMERIKSAAN SEGMEN SELESAI")
 
-    except Exception:
-
-        st.error("Decoder masih mengalami kesalahan.")
-
-        st.code(
-            traceback.format_exc(),
-            language="text"
-        )
-
-    finally:
-
-        import shutil
-        shutil.rmtree(temp_dir, ignore_errors=True)
-
-st.divider()
+except Exception as e:
+    st.error(f"Pengujian gagal: {e}")
 
 st.caption(
     "MURIA TWILIGHT WATCH | NOAA Himawari-9 | V4.0"
