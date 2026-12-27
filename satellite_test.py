@@ -3,6 +3,7 @@ import requests
 import bz2
 import tempfile
 import os
+import xml.etree.ElementTree as ET
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -15,177 +16,364 @@ st.set_page_config(
 )
 
 st.title("🛰️ MURIA TWILIGHT WATCH")
-st.subheader("V4.0 — Visualisasi Citra Himawari-9")
+st.subheader("V4.0 — Himawari-9 Segment Collector")
 
-st.info(
-    "Visualisasi diagnostik kanal inframerah B13 "
-    "menggunakan data asli NOAA Himawari-9."
+st.write(
+    "Mengumpulkan dan memproses sepuluh segmen "
+    "kanal inframerah B13 dari satu waktu pengamatan."
 )
 
-FILE_URL = (
-    "https://noaa-himawari9.s3.amazonaws.com/"
+# ==================================================
+# KONFIGURASI
+# ==================================================
+
+BUCKET = "https://noaa-himawari9.s3.amazonaws.com/"
+
+PREFIX = (
     "AHI-L1b-FLDK/2026/12/27/1630/"
-    "HS_H09_20261227_1630_B13_FLDK_R20_S0910.DAT.bz2"
 )
+
+EXPECTED_SEGMENTS = [
+    f"S{i:02d}10" for i in range(1, 11)
+]
+
+# ==================================================
+# 1. MENCARI SEGMEN NOAA
+# ==================================================
 
 @st.cache_data(ttl=3600)
-def load_satellite_data():
-    response = requests.get(FILE_URL, timeout=180)
-    response.raise_for_status()
+def find_segments():
 
-    raw_data = bz2.decompress(response.content)
-
-    filename = (
-        "HS_H09_20261227_1630_B13_FLDK_R20_S0910.DAT"
+    response = requests.get(
+        BUCKET,
+        params={
+            "list-type": "2",
+            "prefix": PREFIX,
+            "max-keys": "1000"
+        },
+        timeout=60
     )
 
-    with tempfile.TemporaryDirectory() as temp_dir:
-        file_path = os.path.join(temp_dir, filename)
+    response.raise_for_status()
 
-        with open(file_path, "wb") as f:
-            f.write(raw_data)
+    root = ET.fromstring(response.content)
 
-        scene = Scene(
-            filenames=[file_path],
-            reader="ahi_hsd"
-        )
+    namespace = {
+        "s3": "http://s3.amazonaws.com/doc/2006-03-01/"
+    }
 
-        scene.load([10.4])
+    keys = []
 
-        dataset = scene[10.4]
+    for item in root.findall("s3:Contents", namespace):
 
-        values = np.asarray(dataset.values)
+        key = item.findtext("s3:Key", namespaces=namespace)
 
-        area = dataset.attrs.get("area")
+        if (
+            key
+            and "_B13_FLDK_R20_" in key
+            and key.endswith(".DAT.bz2")
+        ):
+            keys.append(key)
 
-        return values, str(dataset.dtype), str(area)
+    return sorted(keys)
+
 
 try:
-    with st.spinner("Mengunduh dan memproses citra satelit..."):
-        values, data_type, area_info = load_satellite_data()
 
-    st.success("Kanal B13 berhasil dimuat!")
+    with st.spinner("Mencari segmen pada server NOAA..."):
 
-    st.markdown("## 1. Informasi Citra")
+        segment_keys = find_segments()
+
+    st.success("Pemeriksaan direktori NOAA berhasil.")
+
+    # Petakan nomor segmen
+    segment_map = {}
+
+    for key in segment_keys:
+
+        filename = key.split("/")[-1]
+
+        for segment in EXPECTED_SEGMENTS:
+
+            if f"_{segment}.DAT.bz2" in filename:
+
+                segment_map[segment] = key
+
+    found = sorted(segment_map.keys())
+
+    missing = [
+        s for s in EXPECTED_SEGMENTS
+        if s not in segment_map
+    ]
+
+    # ==================================================
+    # 2. INVENTARIS SEGMEN
+    # ==================================================
+
+    st.markdown("## 1. Inventaris Segmen B13")
 
     col1, col2, col3 = st.columns(3)
 
-    col1.metric("Jumlah Baris", f"{values.shape[0]:,}")
-    col2.metric("Jumlah Kolom", f"{values.shape[1]:,}")
-    col3.metric("Tipe Data", data_type)
+    col1.metric("Segmen Ditemukan", len(found))
+    col2.metric("Total Segmen", 10)
+    col3.metric("Segmen Hilang", len(missing))
 
-    # Validasi piksel
-    valid = np.isfinite(values)
-    valid_values = values[valid]
+    st.write("Segmen yang ditemukan:")
 
-    if valid_values.size == 0:
-        st.error("Tidak ditemukan piksel valid.")
+    st.code(
+        "\n".join(found) if found else "Belum ditemukan"
+    )
+
+    if missing:
+
+        st.warning(
+            "Belum semua segmen tersedia. "
+            "Hasil belum dapat dianggap sebagai mosaik lengkap."
+        )
+
+        st.write("Segmen yang belum ditemukan:")
+
+        st.code("\n".join(missing))
+
         st.stop()
 
-    valid_percent = valid.mean() * 100
-
-    st.markdown("## 2. Statistik Temperatur Kecerahan")
-
-    c1, c2, c3 = st.columns(3)
-
-    c1.metric(
-        "Minimum",
-        f"{np.percentile(valid_values, 0):.2f} K"
+    st.success(
+        "Seluruh 10 segmen B13 ditemukan."
     )
 
-    c2.metric(
-        "Median",
-        f"{np.median(valid_values):.2f} K"
-    )
+    # ==================================================
+    # 3. DOWNLOAD DAN DEKOMPRESI
+    # ==================================================
 
-    c3.metric(
-        "Maksimum",
-        f"{np.percentile(valid_values, 100):.2f} K"
-    )
+    st.markdown("## 2. Mengunduh Segmen")
 
-    st.metric(
-        "Persentase Piksel Valid",
-        f"{valid_percent:.2f}%"
-    )
+    progress = st.progress(0)
 
-    # Mengurangi resolusi tampilan agar lebih ringan
-    step = 4
+    downloaded_files = []
 
-    image_data = values[::step, ::step]
-    image_mask = np.isfinite(image_data)
+    with tempfile.TemporaryDirectory() as temp_dir:
 
-    # Batas warna berdasarkan persentil
-    vmin = np.percentile(valid_values, 2)
-    vmax = np.percentile(valid_values, 98)
+        for index, segment in enumerate(EXPECTED_SEGMENTS):
 
-    st.markdown("## 3. Citra Inframerah B13")
+            key = segment_map[segment]
 
-    st.caption(
-        "Tampilan diagnostik. Area terang menunjukkan "
-        "nilai temperatur kecerahan lebih rendah; "
-        "interpretasi awan tetap memerlukan pemeriksaan lanjutan."
-    )
+            url = BUCKET + key
 
-    fig, ax = plt.subplots(figsize=(10, 8))
+            filename = key.split("/")[-1]
 
-    masked_image = np.ma.masked_invalid(image_data)
+            raw_filename = filename.removesuffix(".bz2")
 
-    im = ax.imshow(
-        masked_image,
-        cmap="gray_r",
-        vmin=vmin,
-        vmax=vmax,
-        interpolation="nearest"
-    )
+            compressed_path = os.path.join(
+                temp_dir,
+                filename
+            )
 
-    ax.set_title("Himawari-9 B13 — Brightness Temperature")
-    ax.set_xlabel("Kolom piksel")
-    ax.set_ylabel("Baris piksel")
+            raw_path = os.path.join(
+                temp_dir,
+                raw_filename
+            )
 
-    fig.colorbar(
-        im,
-        ax=ax,
-        label="Brightness Temperature (Kelvin)"
-    )
+            response = requests.get(
+                url,
+                timeout=180
+            )
 
-    st.pyplot(fig)
-    plt.close(fig)
+            response.raise_for_status()
 
-    st.markdown("## 4. Peta Validitas Data")
+            with open(compressed_path, "wb") as f:
+                f.write(response.content)
 
-    st.caption(
-        "Putih = piksel valid. Hitam = piksel tidak valid."
-    )
+            with bz2.open(compressed_path, "rb") as source:
+                with open(raw_path, "wb") as target:
+                    while True:
+                        chunk = source.read(1024 * 1024)
 
-    fig2, ax2 = plt.subplots(figsize=(10, 8))
+                        if not chunk:
+                            break
 
-    ax2.imshow(
-        np.isfinite(image_data),
-        cmap="gray",
-        interpolation="nearest"
-    )
+                        target.write(chunk)
 
-    ax2.set_title("Peta Validitas Piksel B13")
-    ax2.set_xlabel("Kolom piksel")
-    ax2.set_ylabel("Baris piksel")
+            downloaded_files.append(raw_path)
 
-    st.pyplot(fig2)
-    plt.close(fig2)
+            progress.progress(
+                (index + 1) / 10
+            )
 
-    st.markdown("## 5. Metadata Area")
+        st.success(
+            f"{len(downloaded_files)} segmen berhasil diunduh."
+        )
 
-    st.code(area_info)
+        # ==================================================
+        # 4. MEMBACA SELURUH SEGMEN DENGAN SATPY
+        # ==================================================
 
-    st.warning(
-        "Metadata area masih perlu diverifikasi. "
-        "Visualisasi ini belum merupakan peta geografis "
-        "dan belum membuktikan cakupan Gunung Muria."
-    )
+        st.markdown("## 3. Pemrosesan Satpy")
 
-    st.success("VISUALISASI DATA B13 BERHASIL")
+        with st.spinner(
+            "Satpy sedang membaca dan menyusun segmen..."
+        ):
+
+            scene = Scene(
+                filenames=downloaded_files,
+                reader="ahi_hsd"
+            )
+
+            scene.load(["B13"])
+
+            dataset = scene["B13"]
+
+            original_shape = dataset.shape
+
+            area = dataset.attrs.get("area")
+
+            # Downsampling untuk mengurangi penggunaan memori
+            image_values = np.asarray(
+                dataset.values[::4, ::4],
+                dtype=np.float32
+            )
+
+        st.success(
+            "Satpy berhasil memproses seluruh segmen."
+        )
+
+        # ==================================================
+        # 5. INFORMASI HASIL
+        # ==================================================
+
+        st.markdown("## 4. Informasi Hasil Pemrosesan")
+
+        c1, c2 = st.columns(2)
+
+        c1.metric(
+            "Dimensi Asli",
+            f"{original_shape[0]:,} × {original_shape[1]:,}"
+        )
+
+        c2.metric(
+            "Ukuran Visualisasi",
+            f"{image_values.shape[0]:,} × {image_values.shape[1]:,}"
+        )
+
+        valid = np.isfinite(image_values)
+
+        valid_values = image_values[valid]
+
+        if valid_values.size == 0:
+
+            st.error("Tidak ditemukan piksel valid.")
+
+            st.stop()
+
+        valid_percent = valid.mean() * 100
+
+        c1, c2, c3 = st.columns(3)
+
+        c1.metric(
+            "Piksel Valid",
+            f"{valid_percent:.2f}%"
+        )
+
+        c2.metric(
+            "Minimum",
+            f"{np.min(valid_values):.2f} K"
+        )
+
+        c3.metric(
+            "Maksimum",
+            f"{np.max(valid_values):.2f} K"
+        )
+
+        # ==================================================
+        # 6. VISUALISASI
+        # ==================================================
+
+        st.markdown("## 5. Citra Inframerah B13")
+
+        vmin = np.percentile(valid_values, 2)
+        vmax = np.percentile(valid_values, 98)
+
+        fig, ax = plt.subplots(figsize=(10, 8))
+
+        masked = np.ma.masked_invalid(image_values)
+
+        im = ax.imshow(
+            masked,
+            cmap="gray_r",
+            vmin=vmin,
+            vmax=vmax,
+            interpolation="nearest"
+        )
+
+        ax.set_title(
+            "Himawari-9 Full Disk B13 — Diagnostic View"
+        )
+
+        ax.set_xlabel("Kolom")
+        ax.set_ylabel("Baris")
+
+        fig.colorbar(
+            im,
+            ax=ax,
+            label="Brightness Temperature (K)"
+        )
+
+        st.pyplot(fig)
+
+        plt.close(fig)
+
+        # ==================================================
+        # 7. VALIDITAS DATA
+        # ==================================================
+
+        st.markdown("## 6. Peta Validitas Data")
+
+        fig2, ax2 = plt.subplots(figsize=(10, 8))
+
+        ax2.imshow(
+            valid,
+            cmap="gray",
+            interpolation="nearest"
+        )
+
+        ax2.set_title("B13 Data Coverage")
+
+        st.pyplot(fig2)
+
+        plt.close(fig2)
+
+        # ==================================================
+        # 8. METADATA AREA
+        # ==================================================
+
+        st.markdown("## 7. Metadata Geografis")
+
+        if area is not None:
+
+            st.write("Area ID:", area.area_id)
+
+            st.write("Deskripsi:", area.description)
+
+            st.write("Dimensi area:", area.shape)
+
+            st.write("Batas proyeksi:")
+
+            st.code(str(area.area_extent))
+
+        else:
+
+            st.warning(
+                "Metadata area belum tersedia."
+            )
+
+        st.success(
+            "TAHAP PENGUMPULAN DAN PEMROSESAN SEGMEN SELESAI."
+        )
 
 except Exception as e:
-    st.error(f"Terjadi kesalahan: {e}")
+
+    st.error(
+        f"Proses gagal: {type(e).__name__}: {e}"
+    )
 
 st.caption(
     "MURIA TWILIGHT WATCH | NOAA Himawari-9 | V4.0"
