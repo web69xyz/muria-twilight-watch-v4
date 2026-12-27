@@ -8,18 +8,17 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import gc
-import json
 
 from satpy import Scene
 from pyproj import Transformer
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from math import radians, sin, cos, asin, sqrt
 
 ==========================================================
 
 MURIA TWILIGHT WATCH V4.4.1
 
-STABILITY & MEMORY OPTIMIZATION
+STABILITY AND MEMORY OPTIMIZATION
 
 ==========================================================
 
@@ -35,11 +34,6 @@ st.subheader("V4.4.1 — Stability & Memory Optimization")
 st.write(
 "Validasi geografis citra Himawari-9 menggunakan "
 "referensi garis pantai independen Natural Earth."
-)
-
-st.caption(
-"NOAA Himawari-9 | Satpy | Pyresample | "
-"PyProj | Natural Earth"
 )
 
 ==========================================================
@@ -145,7 +139,7 @@ with SESSION.get(
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_coastline():
 
-response = SESSION.get(
+response = requests.get(
     COASTLINE_URL,
     timeout=(20, 120)
 )
@@ -183,20 +177,12 @@ observation_date,
 observation_time
 ).replace(tzinfo=timezone.utc)
 
+wib_datetime = observation_datetime + timedelta(hours=7)
+
 PREFIX = (
 "AHI-L1b-FLDK/"
 + observation_datetime.strftime("%Y/%m/%d/%H%M/")
 )
-
-wib_datetime = observation_datetime.replace(
-hour=(observation_datetime.hour + 7) % 24
-)
-
-Perhitungan tanggal WIB yang benar.
-
-from datetime import timedelta
-
-wib_datetime = observation_datetime + timedelta(hours=7)
 
 st.info(
 f"Waktu UTC: {observation_datetime:%Y-%m-%d %H:%M} | "
@@ -265,7 +251,6 @@ for segment in EXPECTED_SEGMENTS:
     ]
 
     if matching:
-
         segment_keys[segment] = matching[0]
 
 missing = [
@@ -273,8 +258,14 @@ missing = [
     if segment not in segment_keys
 ]
 
-status.write(
-    f"Segmen ditemukan: {len(segment_keys)}/10"
+st.metric(
+    "Segmen ditemukan",
+    len(segment_keys)
+)
+
+st.metric(
+    "Total segmen",
+    len(EXPECTED_SEGMENTS)
 )
 
 if missing:
@@ -295,7 +286,9 @@ status.update(
     state="complete"
 )
 
-st.success("Seluruh 10 segmen B13 ditemukan.")
+st.success(
+    "Seluruh 10 segmen B13 ditemukan."
+)
 
 except Exception as error:
 
@@ -366,9 +359,7 @@ for index, segment in enumerate(EXPECTED_SEGMENTS):
 
             while True:
 
-                chunk = source.read(
-                    1024 * 1024
-                )
+                chunk = source.read(1024 * 1024)
 
                 if not chunk:
                     break
@@ -377,7 +368,6 @@ for index, segment in enumerate(EXPECTED_SEGMENTS):
 
     downloaded_files.append(raw_path)
 
-    # Hapus file terkompresi setelah dekompresi.
     os.remove(compressed_path)
 
     progress.progress(
@@ -500,17 +490,12 @@ f"{valid_percentage:.2f}%"
 )
 
 col3.metric(
-"Piksel Valid",
+"Jumlah Piksel Valid",
 f"{valid_count:,}"
 )
 
-st.write(
-f"Area ID: {area.area_id}"
-)
-
-st.write(
-f"Proyeksi: {area.crs}"
-)
+st.write(f"Area ID: {area.area_id}")
+st.write(f"Proyeksi: {area.crs}")
 
 st.write(
 f"Ukuran array: {values.nbytes / (1024**2):.2f} MB"
@@ -523,10 +508,6 @@ f"Ukuran array: {values.nbytes / (1024**2):.2f} MB"
 ==========================================================
 
 st.header("6. Citra Inframerah B13")
-
-Hanya visualisasi yang diperkecil.
-
-Array asli tetap digunakan untuk analisis.
 
 display_values = values[
 ::DISPLAY_STEP,
@@ -785,7 +766,6 @@ for line in lines:
     lons = coords[:, 0]
     lats = coords[:, 1]
 
-    # Batas geografis Indonesia dan sekitarnya.
     mask = (
         (lons >= 104)
         & (lons <= 116)
@@ -798,8 +778,6 @@ for line in lines:
     if len(selected_indices) < 2:
         continue
 
-    # Pisahkan segmen yang tidak berurutan
-    # agar tidak membuat garis penghubung palsu.
     for group in split_contiguous(selected_indices):
 
         if len(group) < 2:
@@ -877,7 +855,6 @@ fig, ax = plt.subplots(
     constrained_layout=True
 )
 
-# Downsampling hanya untuk tampilan.
 display = values[
     ::DISPLAY_STEP,
     ::DISPLAY_STEP
@@ -933,18 +910,15 @@ for p in points:
 
 if xlim is not None:
     ax.set_xlim(*xlim)
-
 else:
     ax.set_xlim(xmin, xmax)
 
 if ylim is not None:
     ax.set_ylim(*ylim)
-
 else:
     ax.set_ylim(ymin, ymax)
 
 ax.set_title(title)
-
 ax.set_xlabel("Projection X (meter)")
 ax.set_ylabel("Projection Y (meter)")
 
@@ -1045,8 +1019,7 @@ st.error(
 )
 
 st.write(
-f"Koordinat referensi: "
-f"{MURIA_LAT}, {MURIA_LON}"
+f"Koordinat referensi: {MURIA_LAT}, {MURIA_LON}"
 )
 
 st.write(
@@ -1082,8 +1055,6 @@ st.caption(
 "NOAA Himawari-9 | Natural Earth | "
 "Independent Geographic Validation"
 )
-
-Membersihkan objek sementara.
 
 del scene
 gc.collect()
