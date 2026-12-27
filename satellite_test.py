@@ -4,33 +4,34 @@ import bz2
 import tempfile
 import os
 import xml.etree.ElementTree as ET
+import json
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
 from satpy import Scene
+from pyproj import Transformer
 from datetime import datetime, timezone
 from math import radians, sin, cos, asin, sqrt
 
 
 # ==========================================================
-# MURIA TWILIGHT WATCH V4.3
-# MULTI-POINT GEOGRAPHIC VERIFICATION
+# MURIA TWILIGHT WATCH V4.4
+# INDEPENDENT GEOGRAPHIC VALIDATION
 # ==========================================================
 
 st.set_page_config(
-    page_title="Muria Twilight Watch V4.3",
+    page_title="Muria Twilight Watch V4.4",
     page_icon="🛰️",
     layout="wide"
 )
 
 st.title("🛰️ MURIA TWILIGHT WATCH")
-st.subheader("V4.3 — Multi-Point Geographic Verification")
+st.subheader("V4.4 — Independent Geographic Validation")
 
 st.write(
-    "Pengumpulan Himawari-9 B13, pemrosesan Satpy, "
-    "dan pengujian geografis menggunakan beberapa titik "
-    "referensi di Jawa."
+    "Validasi geografis citra Himawari-9 menggunakan "
+    "referensi garis pantai independen Natural Earth."
 )
 
 
@@ -40,21 +41,24 @@ st.write(
 
 BUCKET = "https://noaa-himawari9.s3.amazonaws.com/"
 
-EXPECTED_SEGMENTS = [
-    f"S{i:02d}10" for i in range(1, 11)
-]
+COASTLINE_URL = (
+    "https://raw.githubusercontent.com/"
+    "nvkelso/natural-earth-vector/master/"
+    "geojson/ne_50m_coastline.geojson"
+)
 
 MURIA_LAT = -6.66890
 MURIA_LON = 110.90442
 
+EXPECTED_SEGMENTS = [
+    f"S{i:02d}10" for i in range(1, 11)
+]
+
 DEFAULT_DATE = datetime(2026, 12, 27).date()
 DEFAULT_TIME = datetime.strptime("16:30", "%H:%M").time()
 
-# Koordinat kota sebagai titik uji geografis.
-# Ini adalah titik perkiraan pusat kota, bukan titik survei.
-
 REFERENCE_POINTS = {
-    "Gunung Muria": (MURIA_LON, MURIA_LAT),
+    "Gunung Muria": (110.90442, -6.66890),
     "Jepara": (110.6710, -6.5890),
     "Kudus": (110.8405, -6.8048),
     "Semarang": (110.4203, -6.9667),
@@ -64,7 +68,7 @@ REFERENCE_POINTS = {
 
 
 # ==========================================================
-# 2. FUNGSI JARAK
+# 2. FUNGSI
 # ==========================================================
 
 def haversine(lon1, lat1, lon2, lat2):
@@ -93,7 +97,7 @@ def scalar(value):
 
 
 # ==========================================================
-# 3. WAKTU PENGAMATAN
+# 3. WAKTU
 # ==========================================================
 
 st.header("1. Waktu Pengamatan")
@@ -117,10 +121,10 @@ observation_datetime = datetime.combine(
     observation_time
 ).replace(tzinfo=timezone.utc)
 
-date_path = observation_datetime.strftime("%Y/%m/%d")
-time_path = observation_datetime.strftime("%H%M")
-
-PREFIX = f"AHI-L1b-FLDK/{date_path}/{time_path}/"
+PREFIX = (
+    "AHI-L1b-FLDK/"
+    + observation_datetime.strftime("%Y/%m/%d/%H%M/")
+)
 
 st.info(
     f"Waktu UTC: {observation_datetime:%Y-%m-%d %H:%M} | "
@@ -128,10 +132,10 @@ st.info(
 )
 
 if not st.button(
-    "🚀 Mulai Pengumpulan dan Verifikasi",
+    "🚀 Mulai Validasi Geografis",
     type="primary"
 ):
-    st.info("Pilih waktu pengamatan, kemudian tekan tombol mulai.")
+    st.info("Pilih waktu pengamatan dan tekan tombol mulai.")
     st.stop()
 
 
@@ -186,9 +190,9 @@ try:
         if segment not in segment_keys
     ]
 
-    st.metric("Segmen Ditemukan", len(segment_keys))
-    st.metric("Total Segmen", len(EXPECTED_SEGMENTS))
-    st.metric("Segmen Hilang", len(missing))
+    st.metric("Segmen ditemukan", len(segment_keys))
+    st.metric("Total segmen", len(EXPECTED_SEGMENTS))
+    st.metric("Segmen hilang", len(missing))
 
     st.write(", ".join(segment_keys.keys()))
 
@@ -200,15 +204,15 @@ try:
 
 except Exception as e:
 
-    st.error(f"Gagal memeriksa inventaris: {e}")
+    st.error(f"Inventaris gagal: {e}")
     st.stop()
 
 
 # ==========================================================
-# 5. DOWNLOAD DAN DEKOMPRESI
+# 5. DOWNLOAD
 # ==========================================================
 
-st.header("3. Mengunduh Segmen")
+st.header("3. Download dan Dekompresi")
 
 downloaded_files = []
 
@@ -223,28 +227,27 @@ try:
     for index, segment in enumerate(EXPECTED_SEGMENTS):
 
         key = segment_keys[segment]
-
-        file_name = os.path.basename(key)
+        filename = os.path.basename(key)
 
         compressed_path = os.path.join(
             temp_dir,
-            file_name
+            filename
         )
 
         raw_path = os.path.join(
             temp_dir,
-            file_name[:-4]
+            filename[:-4]
         )
 
-        download = requests.get(
+        result = requests.get(
             BUCKET + key,
             timeout=180
         )
 
-        download.raise_for_status()
+        result.raise_for_status()
 
         with open(compressed_path, "wb") as file:
-            file.write(download.content)
+            file.write(result.content)
 
         with bz2.open(compressed_path, "rb") as source:
             with open(raw_path, "wb") as target:
@@ -263,10 +266,7 @@ try:
             (index + 1) / len(EXPECTED_SEGMENTS)
         )
 
-    st.success(
-        f"{len(downloaded_files)} segmen berhasil diunduh "
-        "dan didekompresi."
-    )
+    st.success("Download dan dekompresi berhasil.")
 
 except Exception as e:
 
@@ -294,28 +294,25 @@ try:
     area = dataset.attrs.get("area")
 
     if area is None:
-        st.error("Metadata geografis tidak tersedia.")
+        st.error("Metadata area tidak tersedia.")
         st.stop()
 
-    full_values = np.asarray(
+    values = np.asarray(
         dataset.values,
         dtype=np.float32
     )
 
-    height, width = full_values.shape
+    height, width = values.shape
 
-    if tuple(area.shape) != tuple(full_values.shape):
-        st.error(
-            f"Dimensi area {area.shape} berbeda dengan "
-            f"dimensi data {full_values.shape}."
-        )
+    if tuple(area.shape) != tuple(values.shape):
+        st.error("Dimensi area dan citra berbeda.")
         st.stop()
 
-    st.success("Pemrosesan Satpy berhasil.")
+    st.success("Satpy berhasil memproses B13.")
 
 except Exception as e:
 
-    st.error(f"Pemrosesan Satpy gagal: {e}")
+    st.error(f"Satpy error: {e}")
     st.stop()
 
 
@@ -325,42 +322,27 @@ except Exception as e:
 
 st.header("5. Informasi Hasil")
 
-valid_mask = np.isfinite(full_values)
+valid = np.isfinite(values)
 
-valid_count = int(valid_mask.sum())
-total_count = int(full_values.size)
+valid_count = int(valid.sum())
 
-valid_percentage = (
-    valid_count / total_count * 100
-    if total_count else 0
-)
-
-c1, c2, c3 = st.columns(3)
-
-c1.metric(
-    "Dimensi",
+st.metric(
+    "Dimensi Citra",
     f"{width:,} × {height:,}"
 )
 
-c2.metric(
+st.metric(
     "Piksel Valid",
-    f"{valid_percentage:.2f}%"
+    f"{valid_count / values.size * 100:.2f}%"
 )
 
-c3.metric(
-    "Jumlah Piksel Valid",
-    f"{valid_count:,}"
+st.write(
+    f"Area ID: {area.area_id}"
 )
 
-if valid_count:
-
-    st.write(
-        f"Minimum: {float(np.nanmin(full_values)):.2f} K"
-    )
-
-    st.write(
-        f"Maksimum: {float(np.nanmax(full_values)):.2f} K"
-    )
+st.write(
+    f"Proyeksi: {area.crs}"
+)
 
 
 # ==========================================================
@@ -372,14 +354,14 @@ st.header("6. Citra Inframerah B13")
 fig, ax = plt.subplots(figsize=(10, 8))
 
 im = ax.imshow(
-    full_values[::4, ::4],
+    values[::4, ::4],
     cmap="inferno",
     origin="upper"
 )
 
 ax.set_title("Himawari-9 B13")
-ax.set_xlabel("Column")
-ax.set_ylabel("Row")
+ax.set_xlabel("Column / 4")
+ax.set_ylabel("Row / 4")
 
 plt.colorbar(
     im,
@@ -392,453 +374,423 @@ plt.close(fig)
 
 
 # ==========================================================
-# 9. METADATA GEOGRAFIS
+# 9. TRANSFORMASI KOORDINAT
 # ==========================================================
 
-st.header("7. Metadata Geografis")
-
-st.write(f"Area ID: {area.area_id}")
-st.write(f"Deskripsi: {area.description}")
-st.write(f"Dimensi area: {area.shape}")
-st.write(f"Batas proyeksi: {area.area_extent}")
-
-st.write("Parameter proyeksi:")
-
-st.code(str(area.crs))
-
-
-# ==========================================================
-# 10. MULTI-POINT GEOGRAPHIC VERIFICATION
-# ==========================================================
-
-st.header("8. Multi-Point Geographic Verification")
-
-st.warning(
-    "Titik kota berikut merupakan koordinat perkiraan. "
-    "Pengujian ini memeriksa konsistensi transformasi "
-    "geografis, bukan survei akurasi lapangan."
-)
-
-names = list(REFERENCE_POINTS.keys())
-
-longitudes = np.array([
-    REFERENCE_POINTS[name][0]
-    for name in names
-])
-
-latitudes = np.array([
-    REFERENCE_POINTS[name][1]
-    for name in names
-])
+st.header("7. Transformasi Geografis")
 
 try:
 
-    # Dokumentasi Pyresample:
-    # hasil get_array_indices_from_lonlat = columns, rows
-
-    columns_result, rows_result = (
-        area.get_array_indices_from_lonlat(
-            longitudes,
-            latitudes
-        )
+    transformer = Transformer.from_crs(
+        "EPSG:4326",
+        area.crs,
+        always_xy=True
     )
 
-    columns_result = np.ma.asarray(columns_result)
-    rows_result = np.ma.asarray(rows_result)
-
-    records = []
-
-    valid_points = []
-
-    for i, name in enumerate(names):
-
-        lon = float(longitudes[i])
-        lat = float(latitudes[i])
-
-        col_value = columns_result[i]
-        row_value = rows_result[i]
-
-        if (
-            np.ma.is_masked(col_value)
-            or np.ma.is_masked(row_value)
-        ):
-
-            records.append({
-                "Titik": name,
-                "Column": None,
-                "Row": None,
-                "Longitude Balik": None,
-                "Latitude Balik": None,
-                "Selisih (m)": None,
-                "Status": "Di luar area"
-            })
-
-            continue
-
-        col = int(col_value)
-        row = int(row_value)
-
-        inside = (
-            0 <= col < width
-            and 0 <= row < height
-        )
-
-        if not inside:
-
-            records.append({
-                "Titik": name,
-                "Column": col,
-                "Row": row,
-                "Longitude Balik": None,
-                "Latitude Balik": None,
-                "Selisih (m)": None,
-                "Status": "Di luar array"
-            })
-
-            continue
-
-        # Konversi balik.
-        # colrow2lonlat menerima COLUMN kemudian ROW.
-
-        reverse_lon, reverse_lat = area.colrow2lonlat(
-            col,
-            row
-        )
-
-        reverse_lon = scalar(reverse_lon)
-        reverse_lat = scalar(reverse_lat)
-
-        error_m = haversine(
-            lon,
-            lat,
-            reverse_lon,
-            reverse_lat
-        )
-
-        local_valid = bool(
-            np.isfinite(full_values[row, col])
-        )
-
-        records.append({
-            "Titik": name,
-            "Column": col,
-            "Row": row,
-            "Longitude Balik": round(reverse_lon, 6),
-            "Latitude Balik": round(reverse_lat, 6),
-            "Selisih (m)": round(error_m, 2),
-            "Status": (
-                "Valid"
-                if local_valid
-                else "Piksel tidak valid"
-            )
-        })
-
-        valid_points.append({
-            "name": name,
-            "lon": lon,
-            "lat": lat,
-            "col": col,
-            "row": row,
-            "error": error_m,
-            "pixel_valid": local_valid
-        })
-
-    result_df = pd.DataFrame(records)
-
-    st.dataframe(
-        result_df,
-        use_container_width=True,
-        hide_index=True
+    reverse_transformer = Transformer.from_crs(
+        area.crs,
+        "EPSG:4326",
+        always_xy=True
     )
 
-    st.metric(
-        "Titik Dalam Area",
-        len(valid_points)
+    st.success(
+        "Transformasi EPSG:4326 ke proyeksi Himawari berhasil."
     )
 
-    st.metric(
-        "Total Titik Pengujian",
-        len(names)
+except Exception as e:
+
+    st.error(f"Transformasi gagal: {e}")
+    st.stop()
+
+
+# ==========================================================
+# 10. REFERENSI TITIK GEOGRAFIS
+# ==========================================================
+
+st.header("8. Pemeriksaan Titik Geografis")
+
+points = []
+
+for name, (lon, lat) in REFERENCE_POINTS.items():
+
+    x, y = transformer.transform(lon, lat)
+
+    col, row = area.get_array_indices_from_lonlat(
+        np.array([lon]),
+        np.array([lat])
     )
 
-    # ======================================================
-    # 11. PEMERIKSAAN MURIA
-    # ======================================================
+    col = int(np.asarray(col).ravel()[0])
+    row = int(np.asarray(row).ravel()[0])
 
-    st.header("9. Pemeriksaan Khusus Gunung Muria")
-
-    muria = next(
-        (
-            point for point in valid_points
-            if point["name"] == "Gunung Muria"
-        ),
-        None
+    inside = (
+        0 <= col < width
+        and 0 <= row < height
     )
 
-    if muria is None:
-
-        st.error(
-            "Koordinat Gunung Muria tidak berhasil "
-            "dipetakan ke dalam area citra."
-        )
-
-    else:
-
-        col = muria["col"]
-        row = muria["row"]
-
-        st.write(f"Latitude referensi: {MURIA_LAT}")
-        st.write(f"Longitude referensi: {MURIA_LON}")
-
-        st.write(f"Column: {col}")
-        st.write(f"Row: {row}")
-
-        st.write(
-            f"Selisih koordinat balik: "
-            f"{muria['error']:.2f} meter"
-        )
-
-        st.write(
-            f"Brightness Temperature: "
-            f"{full_values[row, col]:.2f} K"
-            if np.isfinite(full_values[row, col])
-            else "Brightness Temperature: tidak tersedia"
-        )
-
-        # Resolusi lokal
-
-        center_lon, center_lat = area.colrow2lonlat(
-            col,
-            row
-        )
-
-        center_lon = scalar(center_lon)
-        center_lat = scalar(center_lat)
-
-        pixel_width = float("nan")
-        pixel_height = float("nan")
-
-        if col + 1 < width:
-
-            lon2, lat2 = area.colrow2lonlat(
-                col + 1,
-                row
-            )
-
-            pixel_width = haversine(
-                center_lon,
-                center_lat,
-                scalar(lon2),
-                scalar(lat2)
-            )
-
-        if row + 1 < height:
-
-            lon2, lat2 = area.colrow2lonlat(
-                col,
-                row + 1
-            )
-
-            pixel_height = haversine(
-                center_lon,
-                center_lat,
-                scalar(lon2),
-                scalar(lat2)
-            )
-
-        st.subheader("Resolusi Spasial Lokal")
-
-        rc1, rc2 = st.columns(2)
-
-        rc1.metric(
-            "Jarak Antar Kolom",
-            f"{pixel_width:.2f} m"
-        )
-
-        rc2.metric(
-            "Jarak Antar Baris",
-            f"{pixel_height:.2f} m"
-        )
-
-        # Validitas lingkungan sekitar
-
-        radius = 10
-
-        r1 = max(0, row - radius)
-        r2 = min(height, row + radius + 1)
-
-        c1 = max(0, col - radius)
-        c2 = min(width, col + radius + 1)
-
-        neighborhood = full_values[r1:r2, c1:c2]
-
-        local_count = int(
-            np.isfinite(neighborhood).sum()
-        )
-
-        local_total = int(neighborhood.size)
-
-        st.subheader("Validitas Data Lokal")
-
-        st.metric(
-            "Piksel Valid",
-            f"{local_count}/{local_total}"
-        )
-
-        if local_count:
-
-            st.metric(
-                "Median Brightness Temperature",
-                f"{float(np.nanmedian(neighborhood)):.2f} K"
-            )
-
-        # Citra detail
-
-        st.subheader("Citra Detail Gunung Muria")
-
-        crop_radius = 150
-
-        cr1 = max(0, row - crop_radius)
-        cr2 = min(height, row + crop_radius + 1)
-
-        cc1 = max(0, col - crop_radius)
-        cc2 = min(width, col + crop_radius + 1)
-
-        crop = full_values[cr1:cr2, cc1:cc2]
-
-        fig, ax = plt.subplots(figsize=(8, 8))
-
-        im = ax.imshow(
-            crop,
-            cmap="inferno",
-            origin="upper"
-        )
-
-        ax.scatter(
-            col - cc1,
-            row - cr1,
-            color="lime",
-            marker="+",
-            s=180,
-            linewidths=2
-        )
-
-        ax.set_title("Gunung Muria — B13 Detail")
-        ax.set_xlabel("Column")
-        ax.set_ylabel("Row")
-
-        plt.colorbar(
-            im,
-            ax=ax,
-            label="Brightness Temperature (K)"
-        )
-
-        st.pyplot(fig)
-        plt.close(fig)
-
-    # ======================================================
-    # 12. PETA POSISI TITIK UJI
-    # ======================================================
-
-    st.header("10. Peta Posisi Titik Referensi")
-
-    fig, ax = plt.subplots(figsize=(12, 9))
-
-    ax.imshow(
-        full_values[::4, ::4],
-        cmap="inferno",
-        origin="upper"
+    reverse_lon, reverse_lat = (
+        reverse_transformer.transform(x, y)
     )
 
-    for point in valid_points:
+    error = haversine(
+        lon,
+        lat,
+        reverse_lon,
+        reverse_lat
+    )
 
-        display_col = point["col"] / 4
-        display_row = point["row"] / 4
+    pixel_valid = (
+        bool(np.isfinite(values[row, col]))
+        if inside else False
+    )
 
-        marker_color = (
-            "lime"
-            if point["name"] == "Gunung Muria"
-            else "cyan"
-        )
+    points.append({
+        "name": name,
+        "lon": lon,
+        "lat": lat,
+        "x": x,
+        "y": y,
+        "col": col,
+        "row": row,
+        "inside": inside,
+        "error": error,
+        "pixel_valid": pixel_valid
+    })
 
-        ax.scatter(
-            display_col,
-            display_row,
-            color=marker_color,
-            marker="+",
-            s=100,
-            linewidths=2
-        )
+point_table = pd.DataFrame([
+    {
+        "Titik": p["name"],
+        "Longitude": p["lon"],
+        "Latitude": p["lat"],
+        "Column": p["col"],
+        "Row": p["row"],
+        "Selisih Transformasi (m)": round(p["error"], 3),
+        "Piksel Valid": p["pixel_valid"],
+        "Dalam Area": p["inside"]
+    }
+    for p in points
+])
 
-        ax.annotate(
-            point["name"],
-            (display_col, display_row),
-            xytext=(5, 5),
-            textcoords="offset points",
-            fontsize=8,
-            color="white"
-        )
+st.dataframe(
+    point_table,
+    use_container_width=True,
+    hide_index=True
+)
 
-    ax.set_title("Geographic Reference Points — Himawari-9")
-    ax.set_xlabel("Column / 4")
-    ax.set_ylabel("Row / 4")
 
-    st.pyplot(fig)
-    plt.close(fig)
+# ==========================================================
+# 11. GARIS PANTAI INDEPENDEN
+# ==========================================================
 
-    # ======================================================
-    # 13. STATUS
-    # ======================================================
+st.header("9. Referensi Garis Pantai Natural Earth")
 
-    st.header("11. Status Pemeriksaan")
+try:
 
-    if muria is not None:
+    coast_response = requests.get(
+        COASTLINE_URL,
+        timeout=120
+    )
 
-        if muria["pixel_valid"]:
+    coast_response.raise_for_status()
 
-            st.success(
-                "Piksel pada indeks Gunung Muria "
-                "memiliki data B13 yang valid."
-            )
+    coastline_data = coast_response.json()
 
-        else:
+    st.success(
+        "Data garis pantai Natural Earth berhasil diunduh."
+    )
 
-            st.warning(
-                "Piksel pada indeks Gunung Muria "
-                "tidak memiliki data valid."
-            )
-
-        st.info(
-            "Konversi maju dan balik menunjukkan "
-            "konsistensi internal proyeksi."
-        )
-
-    st.warning(
-        "PENTING: hasil ini belum membuktikan akurasi "
-        "absolut geografis terhadap peta referensi independen. "
-        "Visualisasi juga masih berupa indeks citra, bukan "
-        "peta dasar geografis. Brightness Temperature B13 "
-        "bukan suhu udara permukaan."
+    st.write(
+        f"Jumlah fitur garis pantai: "
+        f"{len(coastline_data['features'])}"
     )
 
 except Exception as e:
 
     st.error(
-        f"Geographic verification error: {e}"
+        f"Gagal mengambil garis pantai independen: {e}"
     )
 
+    st.stop()
+
 
 # ==========================================================
-# 14. RINGKASAN
+# 12. TRANSFORMASI GARIS PANTAI
 # ==========================================================
+
+st.header("10. Overlay Garis Pantai")
+
+xmin, ymin, xmax, ymax = area.area_extent
+
+coast_x = []
+coast_y = []
+
+for feature in coastline_data["features"]:
+
+    geometry = feature.get("geometry")
+
+    if not geometry:
+        continue
+
+    geom_type = geometry.get("type")
+    coordinates = geometry.get("coordinates", [])
+
+    if geom_type == "LineString":
+        lines = [coordinates]
+
+    elif geom_type == "MultiLineString":
+        lines = coordinates
+
+    else:
+        continue
+
+    for line in lines:
+
+        if len(line) < 2:
+            continue
+
+        lons = np.array([
+            point[0] for point in line
+        ])
+
+        lats = np.array([
+            point[1] for point in line
+        ])
+
+        # Batasi ke area geografis yang relevan.
+        mask = (
+            (lons >= 104)
+            & (lons <= 116)
+            & (lats >= -12)
+            & (lats <= 2)
+        )
+
+        if mask.sum() < 2:
+            continue
+
+        selected_lon = lons[mask]
+        selected_lat = lats[mask]
+
+        xx, yy = transformer.transform(
+            selected_lon,
+            selected_lat
+        )
+
+        xx = np.asarray(xx)
+        yy = np.asarray(yy)
+
+        inside_extent = (
+            (xx >= xmin - 200000)
+            & (xx <= xmax + 200000)
+            & (yy >= ymin - 200000)
+            & (yy <= ymax + 200000)
+        )
+
+        if inside_extent.sum() >= 2:
+
+            coast_x.append(xx[inside_extent])
+            coast_y.append(yy[inside_extent])
+
+
+if not coast_x:
+
+    st.error(
+        "Tidak ditemukan garis pantai dalam area citra."
+    )
+
+    st.stop()
+
+
+# ==========================================================
+# 13. VISUALISASI OVERLAY
+# ==========================================================
+
+st.header("11. Peta Satelit dan Garis Pantai")
+
+fig, ax = plt.subplots(figsize=(13, 10))
+
+ax.imshow(
+    values,
+    cmap="gray",
+    origin="upper",
+    extent=(xmin, xmax, ymin, ymax)
+)
+
+for xx, yy in zip(coast_x, coast_y):
+
+    ax.plot(
+        xx,
+        yy,
+        color="cyan",
+        linewidth=0.8
+    )
+
+for p in points:
+
+    if not p["inside"]:
+        continue
+
+    marker_color = (
+        "lime"
+        if p["name"] == "Gunung Muria"
+        else "yellow"
+    )
+
+    ax.scatter(
+        p["x"],
+        p["y"],
+        color=marker_color,
+        marker="+",
+        s=120,
+        linewidths=2
+    )
+
+    ax.annotate(
+        p["name"],
+        (p["x"], p["y"]),
+        xytext=(5, 5),
+        textcoords="offset points",
+        color="white",
+        fontsize=8
+    )
+
+ax.set_xlim(xmin, xmax)
+ax.set_ylim(ymin, ymax)
+
+ax.set_title(
+    "Himawari-9 B13 + Natural Earth Coastline"
+)
+
+ax.set_xlabel("Projection X (meter)")
+ax.set_ylabel("Projection Y (meter)")
+
+st.pyplot(fig)
+plt.close(fig)
+
+
+# ==========================================================
+# 14. ZOOM JAWA TENGAH
+# ==========================================================
+
+st.header("12. Detail Jawa Tengah dan Gunung Muria")
+
+center_x, center_y = transformer.transform(
+    MURIA_LON,
+    MURIA_LAT
+)
+
+zoom_radius = 450000
+
+fig, ax = plt.subplots(figsize=(12, 9))
+
+ax.imshow(
+    values,
+    cmap="gray",
+    origin="upper",
+    extent=(xmin, xmax, ymin, ymax)
+)
+
+for xx, yy in zip(coast_x, coast_y):
+
+    ax.plot(
+        xx,
+        yy,
+        color="cyan",
+        linewidth=1
+    )
+
+for p in points:
+
+    if not p["inside"]:
+        continue
+
+    ax.scatter(
+        p["x"],
+        p["y"],
+        color=(
+            "lime"
+            if p["name"] == "Gunung Muria"
+            else "yellow"
+        ),
+        marker="+",
+        s=120,
+        linewidths=2
+    )
+
+    ax.annotate(
+        p["name"],
+        (p["x"], p["y"]),
+        xytext=(5, 5),
+        textcoords="offset points",
+        color="white",
+        fontsize=8
+    )
+
+ax.set_xlim(
+    center_x - zoom_radius,
+    center_x + zoom_radius
+)
+
+ax.set_ylim(
+    center_y - zoom_radius,
+    center_y + zoom_radius
+)
+
+ax.set_title(
+    "Central Java — Independent Coastline Overlay"
+)
+
+ax.set_xlabel("Projection X (meter)")
+ax.set_ylabel("Projection Y (meter)")
+
+st.pyplot(fig)
+plt.close(fig)
+
+
+# ==========================================================
+# 15. STATUS
+# ==========================================================
+
+st.header("13. Status Validasi")
+
+muria = next(
+    p for p in points
+    if p["name"] == "Gunung Muria"
+)
+
+if muria["inside"] and muria["pixel_valid"]:
+
+    st.success(
+        "Piksel referensi Muria berada di dalam citra "
+        "dan mempunyai data B13 valid."
+    )
+
+else:
+
+    st.error(
+        "Piksel referensi Muria berada di luar area "
+        "atau tidak mempunyai data valid."
+    )
+
+st.info(
+    "Overlay garis pantai adalah pemeriksaan visual "
+    "terhadap referensi geografis independen. "
+    "Natural Earth 1:50m memiliki generalisasi kartografis "
+    "dan tidak dapat digunakan untuk menyatakan akurasi "
+    "posisi tingkat ratusan meter."
+)
+
+st.warning(
+    "B13 merupakan kanal inframerah termal. "
+    "Citra ini belum menunjukkan warna visual langit senja."
+)
 
 st.divider()
 
 st.success(
-    "TAHAP PENGUMPULAN DAN PEMROSESAN SELESAI."
+    "TAHAP V4.4 SELESAI."
 )
 
 st.caption(
-    "MURIA TWILIGHT WATCH V4.3 | NOAA Himawari-9 | "
-    "B13 | Multi-Point Geographic Verification"
+    "MURIA TWILIGHT WATCH V4.4 | NOAA Himawari-9 | "
+    "Natural Earth | Independent Geographic Validation"
 )
