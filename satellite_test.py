@@ -16,9 +16,8 @@ from math import radians, sin, cos, asin, sqrt
 
 # ==========================================================
 
-MURIA TWILIGHT WATCH V4.4.1
-
-STABILITY AND MEMORY OPTIMIZATION
+# MURIA TWILIGHT WATCH V4.4.1
+# STABILITY AND MEMORY OPTIMIZATION
 
 ==========================================================
 
