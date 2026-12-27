@@ -2,6 +2,7 @@ import streamlit as st
 import requests
 import tempfile
 import os
+import bz2
 import traceback
 
 from satpy import Scene
@@ -13,10 +14,10 @@ st.set_page_config(
 )
 
 st.title("🛰️ MURIA TWILIGHT WATCH")
-st.subheader("V4.0 — Himawari-9 Decoder Test")
+st.subheader("V4.0 — Himawari-9 Satellite Decoder")
 
 st.info(
-    "Pengujian pembacaan data mentah "
+    "Pengujian pembacaan data asli NOAA "
     "Himawari-9 menggunakan Satpy."
 )
 
@@ -33,21 +34,18 @@ FILE_URL = (
 
 st.write("### 1. Pemeriksaan Satpy")
 
-try:
-    import satpy
-    st.success(f"Satpy berhasil dimuat. Versi: {satpy.__version__}")
-except Exception as error:
-    st.error(f"Satpy gagal dimuat: {error}")
-    st.stop()
+st.success(
+    f"Satpy berhasil dimuat. Versi: "
+    f"{__import__('satpy').__version__}"
+)
 
-st.write("### 2. Pengujian decoder")
+if st.button("JALANKAN DECODER HIMAWARI-9", type="primary"):
 
-if st.button("UJI DECODER HIMAWARI-9", type="primary"):
-
-    temp_file = None
+    temp_dir = tempfile.mkdtemp()
 
     try:
-        with st.spinner("Mengunduh sampel dan membaca data..."):
+
+        with st.spinner("Mengunduh data NOAA..."):
 
             response = requests.get(
                 FILE_URL,
@@ -56,73 +54,111 @@ if st.button("UJI DECODER HIMAWARI-9", type="primary"):
 
             response.raise_for_status()
 
-            import tempfile
-import os
+            compressed_data = response.content
 
-temp_dir = tempfile.mkdtemp()
+        st.success("Download berhasil.")
 
-original_filename = FILE_KEY.split("/")[-1]
+        st.write(
+            "Ukuran terkompresi:",
+            round(len(compressed_data) / 1048576, 2),
+            "MB"
+        )
 
-temp_file = os.path.join(
-    temp_dir,
-    original_filename
-)
+        with st.spinner("Mendekompresi file BZ2..."):
 
-with open(temp_file, "wb") as file:
-    file.write(response.content)
+            raw_data = bz2.decompress(compressed_data)
 
-            st.success("File sampel berhasil diunduh.")
+        st.success("Dekompresi berhasil.")
+
+        original_name = FILE_KEY.split("/")[-1]
+
+        uncompressed_name = original_name.removesuffix(".bz2")
+
+        temp_file = os.path.join(
+            temp_dir,
+            uncompressed_name
+        )
+
+        with open(temp_file, "wb") as file:
+            file.write(raw_data)
+
+        st.write(
+            "Ukuran data mentah:",
+            round(len(raw_data) / 1048576, 2),
+            "MB"
+        )
+
+        st.write("### 2. Membaca data dengan Satpy")
+
+        with st.spinner("Satpy sedang membaca metadata HSD..."):
 
             scene = Scene(
                 filenames=[temp_file],
                 reader="ahi_hsd"
             )
 
-            st.success("Reader AHI HSD berhasil dibuat.")
+        st.success("Reader AHI HSD berhasil mengenali file.")
 
-            available = scene.available_dataset_names()
+        available = scene.available_dataset_names()
 
-            st.write("Dataset yang dikenali:")
-            st.write(available)
+        st.write("Dataset yang dikenali Satpy:")
 
-            if "B13" not in available:
-                st.error("Kanal B13 tidak ditemukan.")
-                st.stop()
+        st.write([str(item) for item in available])
 
-            scene.load(["B13"])
+        st.write("### 3. Memuat kanal inframerah B13")
 
-            data = scene["B13"]
+        with st.spinner("Memuat data kanal 10.4 mikrometer..."):
 
-            st.success("Kanal B13 berhasil dibaca!")
+            scene.load([10.4])
 
-            st.write("### 3. Informasi data")
+        dataset = scene[10.4]
 
-            st.write("Dimensi data:", data.shape)
+        st.success("Kanal B13 berhasil dibaca!")
 
-            st.write("Tipe data:", str(data.dtype))
+        st.write("### 4. Informasi data")
 
-            st.write("Metadata pengamatan:")
+        col1, col2 = st.columns(2)
 
-            st.json({
-                "start_time": str(data.attrs.get("start_time")),
-                "end_time": str(data.attrs.get("end_time")),
-                "platform_name": str(
-                    data.attrs.get("platform_name")
-                ),
-                "sensor": str(data.attrs.get("sensor")),
-                "area": str(data.attrs.get("area"))
-            })
+        col1.metric(
+            "Jumlah baris",
+            dataset.shape[0]
+        )
 
-            st.write("### 4. Status decoder")
+        col2.metric(
+            "Jumlah kolom",
+            dataset.shape[1]
+        )
 
-            st.success(
-                "Decoder berhasil membaca data B13. "
-                "Citra belum dipotong ke wilayah Muria."
+        st.write("Tipe data:", str(dataset.dtype))
+
+        st.write("Metadata:")
+
+        st.write({
+            "Platform": str(
+                dataset.attrs.get("platform_name")
+            ),
+            "Sensor": str(
+                dataset.attrs.get("sensor")
+            ),
+            "Waktu awal": str(
+                dataset.attrs.get("start_time")
+            ),
+            "Waktu akhir": str(
+                dataset.attrs.get("end_time")
+            ),
+            "Area": str(
+                dataset.attrs.get("area")
             )
+        })
 
-    except Exception as error:
+        st.success(
+            "PENGUJIAN DECODER BERHASIL. "
+            "Data belum dipetakan ke wilayah Muria."
+        )
 
-        st.error("Pengujian decoder gagal.")
+    except Exception:
+
+        st.error("Decoder masih mengalami kesalahan.")
 
         st.code(
             traceback.format_exc(),
@@ -131,8 +167,8 @@ with open(temp_file, "wb") as file:
 
     finally:
 
-        if temp_file and os.path.exists(temp_file):
-            os.remove(temp_file)
+        import shutil
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 st.divider()
 
