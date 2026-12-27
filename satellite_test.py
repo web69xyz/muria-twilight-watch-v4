@@ -1,69 +1,171 @@
 import streamlit as st
 import requests
-from datetime import datetime, timezone
+import xml.etree.ElementTree as ET
+
+from datetime import datetime, timedelta, timezone
 
 st.set_page_config(
-    page_title="Muria Twilight Watch",
+    page_title="Muria Twilight Watch V4",
     page_icon="🛰️",
     layout="wide"
 )
 
 st.title("🛰️ MURIA TWILIGHT WATCH")
-st.subheader("V4.0 — Himawari-9 Satellite Connection Test")
+st.subheader("V4.0 — Himawari-9 Data Discovery")
 
 st.info(
-    "Modul eksperimental untuk menguji koneksi "
-    "ke penyimpanan data satelit NOAA Himawari-9."
+    "Pencarian arsip citra satelit NOAA "
+    "Himawari-9 kanal B13."
 )
 
-BUCKET_URL = (
-    "https://noaa-himawari9.s3.amazonaws.com/"
-    "?list-type=2&max-keys=5"
-)
+BUCKET_URL = "https://noaa-himawari9.s3.amazonaws.com/"
 
-st.write("### 1. Pemeriksaan koneksi NOAA")
+NAMESPACE = {
+    "s3": "http://s3.amazonaws.com/doc/2006-03-01/"
+}
 
-if st.button("UJI KONEKSI SATELIT", type="primary"):
 
-    try:
-        response = requests.get(
-            BUCKET_URL,
-            timeout=30
+def get_satellite_data():
+
+    session = requests.Session()
+    all_files = []
+
+    now = datetime.now(timezone.utc)
+
+    for day_offset in range(3):
+
+        target_date = now - timedelta(days=day_offset)
+
+        prefix = (
+            "AHI-L1b-FLDK/"
+            + target_date.strftime("%Y/%m/%d/")
         )
 
-        if response.status_code == 200:
+        continuation_token = None
 
-            st.success("Koneksi ke server NOAA berhasil!")
+        while True:
 
-            st.write("Status HTTP:", response.status_code)
+            params = {
+                "list-type": "2",
+                "prefix": prefix,
+                "max-keys": "1000"
+            }
 
-            st.write(
-                "Waktu pengujian:",
-                datetime.now(timezone.utc).strftime(
-                    "%Y-%m-%d %H:%M:%S UTC"
+            if continuation_token:
+                params["continuation-token"] = continuation_token
+
+            response = session.get(
+                BUCKET_URL,
+                params=params,
+                timeout=30
+            )
+
+            response.raise_for_status()
+
+            root = ET.fromstring(response.content)
+
+            for item in root.findall("s3:Contents", NAMESPACE):
+
+                key = item.findtext("s3:Key", default="", namespaces=NAMESPACE)
+
+                modified = item.findtext(
+                    "s3:LastModified",
+                    default="",
+                    namespaces=NAMESPACE
                 )
+
+                size = item.findtext(
+                    "s3:Size",
+                    default="0",
+                    namespaces=NAMESPACE
+                )
+
+                if "_B13_FLDK_" in key and key.endswith(".DAT.bz2"):
+
+                    all_files.append({
+                        "Key": key,
+                        "Last Modified": modified,
+                        "Size (MB)": round(int(size) / 1048576, 2)
+                    })
+
+            truncated = root.findtext(
+                "s3:IsTruncated",
+                default="false",
+                namespaces=NAMESPACE
             )
 
-            st.write("### 2. Respons server NOAA")
+            if truncated.lower() != "true":
+                break
 
-            st.code(
-                response.text[:3000],
-                language="xml"
+            continuation_token = root.findtext(
+                "s3:NextContinuationToken",
+                default="",
+                namespaces=NAMESPACE
             )
 
-        else:
-            st.error(
-                f"Server memberikan HTTP {response.status_code}"
-            )
+            if not continuation_token:
+                break
 
-    except requests.exceptions.Timeout:
-        st.error("Koneksi mengalami timeout.")
+    return sorted(
+        all_files,
+        key=lambda x: x["Key"],
+        reverse=True
+    )
 
-    except requests.exceptions.RequestException as error:
-        st.error(f"Koneksi gagal: {error}")
 
-st.divider()
+if st.button("CARI CITRA HIMAWARI TERBARU", type="primary"):
+
+    with st.spinner("Menghubungi NOAA dan mencari data..."):
+
+        try:
+
+            files = get_satellite_data()
+
+            if files:
+
+                st.success(
+                    f"Ditemukan {len(files)} file kanal B13."
+                )
+
+                st.write("### Data satelit terbaru")
+
+                for index, item in enumerate(files[:20], start=1):
+
+                    st.write(f"**{index}. File NOAA**")
+
+                    st.code(item["Key"])
+
+                    col1, col2 = st.columns(2)
+
+                    col1.metric(
+                        "Ukuran",
+                        f'{item["Size (MB)"]} MB'
+                    )
+
+                    col2.write(
+                        "Last Modified: "
+                        + item["Last Modified"]
+                    )
+
+                    st.divider()
+
+            else:
+
+                st.warning(
+                    "Belum ditemukan file B13 "
+                    "dalam pencarian tiga hari terakhir."
+                )
+
+        except requests.exceptions.RequestException as error:
+
+            st.error(f"Kesalahan koneksi NOAA: {error}")
+
+        except Exception as error:
+
+            st.error(f"Kesalahan pemrosesan data: {error}")
+
 
 st.caption(
-    "MURIA TWILIGHT WATCH | Experimental Satellite Module | V4.0"
+    "Data source: NOAA Himawari-9 Open Data | "
+    "Experimental Module V4.0"
 )
