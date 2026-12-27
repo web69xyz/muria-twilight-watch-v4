@@ -1,8 +1,10 @@
 import streamlit as st
 import requests
-import bz2
-import hashlib
-from datetime import datetime, timezone
+import tempfile
+import os
+import traceback
+
+from satpy import Scene
 
 st.set_page_config(
     page_title="Muria Twilight Watch V4",
@@ -11,82 +13,121 @@ st.set_page_config(
 )
 
 st.title("🛰️ MURIA TWILIGHT WATCH")
-st.subheader("V4.0 — NOAA Satellite Download Test")
+st.subheader("V4.0 — Himawari-9 Decoder Test")
 
-BUCKET = "https://noaa-himawari9.s3.amazonaws.com/"
+st.info(
+    "Pengujian pembacaan data mentah "
+    "Himawari-9 menggunakan Satpy."
+)
 
 FILE_KEY = (
     "AHI-L1b-FLDK/2026/12/27/1630/"
-    "HS_H09_20261227_1630_B13_FLDK_R20_S0910.DAT.bz2"
+    "HS_H09_20261227_1630_B13_FLDK_R20_"
+    "S0910.DAT.bz2"
 )
 
-st.info("Pengujian pengunduhan satu sampel data satelit NOAA.")
+FILE_URL = (
+    "https://noaa-himawari9.s3.amazonaws.com/"
+    + FILE_KEY
+)
 
-if st.button("DOWNLOAD DATA SATELIT", type="primary"):
+st.write("### 1. Pemeriksaan Satpy")
+
+try:
+    import satpy
+    st.success(f"Satpy berhasil dimuat. Versi: {satpy.__version__}")
+except Exception as error:
+    st.error(f"Satpy gagal dimuat: {error}")
+    st.stop()
+
+st.write("### 2. Pengujian decoder")
+
+if st.button("UJI DECODER HIMAWARI-9", type="primary"):
+
+    temp_file = None
 
     try:
-        with st.spinner("Mengunduh data dari NOAA..."):
+        with st.spinner("Mengunduh sampel dan membaca data..."):
 
             response = requests.get(
-                BUCKET + FILE_KEY,
-                timeout=60
+                FILE_URL,
+                timeout=90
             )
 
             response.raise_for_status()
 
-            compressed_data = response.content
+            with tempfile.NamedTemporaryFile(
+                suffix=".DAT.bz2",
+                delete=False
+            ) as file:
+                file.write(response.content)
+                temp_file = file.name
 
-            st.success("Download berhasil!")
+            st.success("File sampel berhasil diunduh.")
 
-            st.metric(
-                "Ukuran file terunduh",
-                f"{len(compressed_data) / 1048576:.2f} MB"
+            scene = Scene(
+                filenames=[temp_file],
+                reader="ahi_hsd"
             )
 
-            st.write(
-                "HTTP Status:",
-                response.status_code
+            st.success("Reader AHI HSD berhasil dibuat.")
+
+            available = scene.available_dataset_names()
+
+            st.write("Dataset yang dikenali:")
+            st.write(available)
+
+            if "B13" not in available:
+                st.error("Kanal B13 tidak ditemukan.")
+                st.stop()
+
+            scene.load(["B13"])
+
+            data = scene["B13"]
+
+            st.success("Kanal B13 berhasil dibaca!")
+
+            st.write("### 3. Informasi data")
+
+            st.write("Dimensi data:", data.shape)
+
+            st.write("Tipe data:", str(data.dtype))
+
+            st.write("Metadata pengamatan:")
+
+            st.json({
+                "start_time": str(data.attrs.get("start_time")),
+                "end_time": str(data.attrs.get("end_time")),
+                "platform_name": str(
+                    data.attrs.get("platform_name")
+                ),
+                "sensor": str(data.attrs.get("sensor")),
+                "area": str(data.attrs.get("area"))
+            })
+
+            st.write("### 4. Status decoder")
+
+            st.success(
+                "Decoder berhasil membaca data B13. "
+                "Citra belum dipotong ke wilayah Muria."
             )
-
-            st.write(
-                "SHA-256:",
-                hashlib.sha256(compressed_data).hexdigest()
-            )
-
-            st.write("### Pemeriksaan format")
-
-            decompressed_data = bz2.decompress(compressed_data)
-
-            st.success("File BZ2 berhasil didekompresi!")
-
-            st.metric(
-                "Ukuran data setelah dekompresi",
-                f"{len(decompressed_data) / 1048576:.2f} MB"
-            )
-
-            st.write(
-                "Waktu pengujian:",
-                datetime.now(timezone.utc).strftime(
-                    "%Y-%m-%d %H:%M:%S UTC"
-                )
-            )
-
-            st.download_button(
-                "UNDUH DATA MENTAH",
-                data=compressed_data,
-                file_name="himawari_B13_sample.DAT.bz2",
-                mime="application/octet-stream"
-            )
-
-    except requests.exceptions.RequestException as error:
-        st.error(f"Download gagal: {error}")
-
-    except (OSError, EOFError) as error:
-        st.error(f"Dekompresi gagal: {error}")
 
     except Exception as error:
-        st.error(f"Kesalahan: {error}")
+
+        st.error("Pengujian decoder gagal.")
+
+        st.code(
+            traceback.format_exc(),
+            language="text"
+        )
+
+    finally:
+
+        if temp_file and os.path.exists(temp_file):
+            os.remove(temp_file)
 
 st.divider()
 
-st.caption("MURIA TWILIGHT WATCH | V4.0")
+st.caption(
+    "MURIA TWILIGHT WATCH | NOAA Himawari-9 | V4.0"
+)
