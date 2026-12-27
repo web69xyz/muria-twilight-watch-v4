@@ -1,8 +1,8 @@
 import streamlit as st
 import requests
-import xml.etree.ElementTree as ET
-
-from datetime import datetime, timedelta, timezone
+import bz2
+import hashlib
+from datetime import datetime, timezone
 
 st.set_page_config(
     page_title="Muria Twilight Watch V4",
@@ -11,161 +11,82 @@ st.set_page_config(
 )
 
 st.title("🛰️ MURIA TWILIGHT WATCH")
-st.subheader("V4.0 — Himawari-9 Data Discovery")
+st.subheader("V4.0 — NOAA Satellite Download Test")
 
-st.info(
-    "Pencarian arsip citra satelit NOAA "
-    "Himawari-9 kanal B13."
+BUCKET = "https://noaa-himawari9.s3.amazonaws.com/"
+
+FILE_KEY = (
+    "AHI-L1b-FLDK/2026/12/27/1630/"
+    "HS_H09_20261227_1630_B13_FLDK_R20_S0910.DAT.bz2"
 )
 
-BUCKET_URL = "https://noaa-himawari9.s3.amazonaws.com/"
+st.info("Pengujian pengunduhan satu sampel data satelit NOAA.")
 
-NAMESPACE = {
-    "s3": "http://s3.amazonaws.com/doc/2006-03-01/"
-}
+if st.button("DOWNLOAD DATA SATELIT", type="primary"):
 
+    try:
+        with st.spinner("Mengunduh data dari NOAA..."):
 
-def get_satellite_data():
-
-    session = requests.Session()
-    all_files = []
-
-    now = datetime.now(timezone.utc)
-
-    for day_offset in range(3):
-
-        target_date = now - timedelta(days=day_offset)
-
-        prefix = (
-            "AHI-L1b-FLDK/"
-            + target_date.strftime("%Y/%m/%d/")
-        )
-
-        continuation_token = None
-
-        while True:
-
-            params = {
-                "list-type": "2",
-                "prefix": prefix,
-                "max-keys": "1000"
-            }
-
-            if continuation_token:
-                params["continuation-token"] = continuation_token
-
-            response = session.get(
-                BUCKET_URL,
-                params=params,
-                timeout=30
+            response = requests.get(
+                BUCKET + FILE_KEY,
+                timeout=60
             )
 
             response.raise_for_status()
 
-            root = ET.fromstring(response.content)
+            compressed_data = response.content
 
-            for item in root.findall("s3:Contents", NAMESPACE):
+            st.success("Download berhasil!")
 
-                key = item.findtext("s3:Key", default="", namespaces=NAMESPACE)
-
-                modified = item.findtext(
-                    "s3:LastModified",
-                    default="",
-                    namespaces=NAMESPACE
-                )
-
-                size = item.findtext(
-                    "s3:Size",
-                    default="0",
-                    namespaces=NAMESPACE
-                )
-
-                if "_B13_FLDK_" in key and key.endswith(".DAT.bz2"):
-
-                    all_files.append({
-                        "Key": key,
-                        "Last Modified": modified,
-                        "Size (MB)": round(int(size) / 1048576, 2)
-                    })
-
-            truncated = root.findtext(
-                "s3:IsTruncated",
-                default="false",
-                namespaces=NAMESPACE
+            st.metric(
+                "Ukuran file terunduh",
+                f"{len(compressed_data) / 1048576:.2f} MB"
             )
 
-            if truncated.lower() != "true":
-                break
-
-            continuation_token = root.findtext(
-                "s3:NextContinuationToken",
-                default="",
-                namespaces=NAMESPACE
+            st.write(
+                "HTTP Status:",
+                response.status_code
             )
 
-            if not continuation_token:
-                break
+            st.write(
+                "SHA-256:",
+                hashlib.sha256(compressed_data).hexdigest()
+            )
 
-    return sorted(
-        all_files,
-        key=lambda x: x["Key"],
-        reverse=True
-    )
+            st.write("### Pemeriksaan format")
 
+            decompressed_data = bz2.decompress(compressed_data)
 
-if st.button("CARI CITRA HIMAWARI TERBARU", type="primary"):
+            st.success("File BZ2 berhasil didekompresi!")
 
-    with st.spinner("Menghubungi NOAA dan mencari data..."):
+            st.metric(
+                "Ukuran data setelah dekompresi",
+                f"{len(decompressed_data) / 1048576:.2f} MB"
+            )
 
-        try:
-
-            files = get_satellite_data()
-
-            if files:
-
-                st.success(
-                    f"Ditemukan {len(files)} file kanal B13."
+            st.write(
+                "Waktu pengujian:",
+                datetime.now(timezone.utc).strftime(
+                    "%Y-%m-%d %H:%M:%S UTC"
                 )
+            )
 
-                st.write("### Data satelit terbaru")
+            st.download_button(
+                "UNDUH DATA MENTAH",
+                data=compressed_data,
+                file_name="himawari_B13_sample.DAT.bz2",
+                mime="application/octet-stream"
+            )
 
-                for index, item in enumerate(files[:20], start=1):
+    except requests.exceptions.RequestException as error:
+        st.error(f"Download gagal: {error}")
 
-                    st.write(f"**{index}. File NOAA**")
+    except (OSError, EOFError) as error:
+        st.error(f"Dekompresi gagal: {error}")
 
-                    st.code(item["Key"])
+    except Exception as error:
+        st.error(f"Kesalahan: {error}")
 
-                    col1, col2 = st.columns(2)
+st.divider()
 
-                    col1.metric(
-                        "Ukuran",
-                        f'{item["Size (MB)"]} MB'
-                    )
-
-                    col2.write(
-                        "Last Modified: "
-                        + item["Last Modified"]
-                    )
-
-                    st.divider()
-
-            else:
-
-                st.warning(
-                    "Belum ditemukan file B13 "
-                    "dalam pencarian tiga hari terakhir."
-                )
-
-        except requests.exceptions.RequestException as error:
-
-            st.error(f"Kesalahan koneksi NOAA: {error}")
-
-        except Exception as error:
-
-            st.error(f"Kesalahan pemrosesan data: {error}")
-
-
-st.caption(
-    "Data source: NOAA Himawari-9 Open Data | "
-    "Experimental Module V4.0"
-)
+st.caption("MURIA TWILIGHT WATCH | V4.0")
