@@ -1,684 +1,794 @@
-# ============================================================
-# MURIA TWILIGHT WATCH V4.7.0
-# INDEPENDENT GEOLOCATION VALIDATION
-#
-# Main file: satellite_test_v47.py
-# Branch: v4.7-independent-validation
-#
-# Fitur:
-# 1. Mengambil seluruh segmen Himawari-9 B13 dari NOAA S3.
-# 2. Membaca metadata Block #7 setiap segmen.
-# 3. Memeriksa sequence dan First Line Number.
-# 4. Memuat seluruh segmen menggunakan Satpy AHI HSD.
-# 5. Menghitung koordinat piksel beberapa landmark.
-# 6. Membandingkan koordinat Muria dengan baseline V4.6.3.
-# 7. Mengekspor laporan CSV.
-#
-# CATATAN:
-# Hasil Satpy bukan bukti akurasi absolut GNSS.
-# Koreksi navigasi Block #8 belum diterapkan manual.
-# ============================================================
-
+import streamlit as st
+import requests
 import bz2
-import datetime as dt
-import re
+import struct
+import pandas as pd
+import math
 import tempfile
-import xml.etree.ElementTree as ET
+import os
+import re
+import numpy as np
 
 from pathlib import Path
-
-import pandas as pd
-import requests
-import streamlit as st
+from datetime import datetime, timezone
+from xml.etree import ElementTree
 
 
 # ============================================================
-# KONFIGURASI
+# MURIA TWILIGHT WATCH V4.7.1
+# INDEPENDENT GEOLOCATION VALIDATION
 # ============================================================
 
-APP_VERSION = "4.7.0"
+st.set_page_config(
+    page_title="Muria Twilight Watch V4.7.1",
+    page_icon="🛰️",
+    layout="wide"
+)
 
-S3_BASE = "https://noaa-himawari9.s3.amazonaws.com/"
+st.title("🛰️ MURIA TWILIGHT WATCH")
+st.subheader("V4.7.1 — INDEPENDENT GEOLOCATION VALIDATION")
 
-BAND_MARKER = "_B13_FLDK_R20_"
+st.info(
+    "Validasi metadata seluruh segmen Himawari-9 B13, "
+    "pemeriksaan Block #7, dan perbandingan geolokasi Satpy."
+)
 
-REQUEST_TIMEOUT = 120
+NOAA_URL = "https://noaa-himawari9.s3.amazonaws.com/"
+
+MURIA_LAT = -6.6689
+MURIA_LON = 110.90442
+
+SCALE = 65536.0
+
+REQUEST_TIMEOUT = 180
 
 
 # ============================================================
-# REFERENSI KOORDINAT
+# BASELINE V4.6.3
+# ============================================================
+
+V463_BASELINE = {
+    "date": "2026-12-27",
+    "time": "1630",
+    "latitude": -6.6689,
+    "longitude": 110.90442,
+    "global_row": 2756.7429061801054,
+    "global_column": 2723.7533762495937,
+    "target_segment": 6,
+    "first_line": 2751
+}
+
+
+# ============================================================
+# LANDMARKS
 # ============================================================
 
 LANDMARKS = [
-
     {
-        "Nama": "Gunung Muria",
-        "Latitude": -6.6689,
-        "Longitude": 110.90442
+        "name": "Gunung Muria",
+        "lat": -6.6689,
+        "lon": 110.90442
     },
-
     {
-        "Nama": "Kudus",
-        "Latitude": -6.8048,
-        "Longitude": 110.8405
+        "name": "Kudus",
+        "lat": -6.8048,
+        "lon": 110.8405
     },
-
     {
-        "Nama": "Jepara",
-        "Latitude": -6.5889,
-        "Longitude": 110.6680
+        "name": "Jepara",
+        "lat": -6.5889,
+        "lon": 110.6680
     },
-
     {
-        "Nama": "Semarang",
-        "Latitude": -6.9667,
-        "Longitude": 110.4167
+        "name": "Semarang",
+        "lat": -6.9667,
+        "lon": 110.4167
     },
-
     {
-        "Nama": "Yogyakarta",
-        "Latitude": -7.7956,
-        "Longitude": 110.3695
+        "name": "Yogyakarta",
+        "lat": -7.7956,
+        "lon": 110.3695
     },
-
     {
-        "Nama": "Surabaya",
-        "Latitude": -7.2575,
-        "Longitude": 112.7521
+        "name": "Surabaya",
+        "lat": -7.2575,
+        "lon": 112.7521
     }
 ]
 
 
 # ============================================================
-# BASELINE V4.6.3
-# DATA CSV YANG DIKIRIM PENGGUNA
+# GENERAL FUNCTIONS
 # ============================================================
 
-V463_BASELINE = {
+def read_exact(file_obj, length):
 
-    "Tanggal": "2026-12-27",
+    data = file_obj.read(length)
 
-    "Waktu": "1630",
+    if len(data) != length:
+        raise ValueError(
+            f"Header tidak lengkap. "
+            f"Diminta {length} byte, diterima {len(data)}."
+        )
 
-    "Latitude": -6.6689,
-
-    "Longitude": 110.90442,
-
-    "Global_Row": 2756.7429061801054,
-
-    "Global_Column": 2723.7533762495937,
-
-    "Target_Segment": 6,
-
-    "First_Line": 2751,
-
-    "Local_Row": 6.742906180105365
-
-}
+    return data
 
 
-# ============================================================
-# STREAMLIT CONFIGURATION
-# ============================================================
+def unpack_value(endian, fmt, data):
 
-st.set_page_config(
+    return struct.unpack(
+        endian + fmt,
+        data
+    )[0]
 
-    page_title="Muria Twilight Watch V4.7",
 
-    page_icon="🛰️",
+def safe_text(data):
 
-    layout="wide"
-
-)
+    return data.decode(
+        "ascii",
+        errors="replace"
+    ).strip(" \x00")
 
 
 # ============================================================
-# FUNGSI BYTE ORDER
-# ============================================================
-
-def get_byte_order(flag):
-
-    if flag == 0:
-
-        return "big"
-
-    elif flag == 1:
-
-        return "little"
-
-    raise ValueError(
-        f"Byte order flag tidak dikenal: {flag}"
-    )
-
-
-# ============================================================
-# PEMBACA HEADER HSD
+# HSD HEADER READER
+# BERDASARKAN PARSER V4.6.3
 # ============================================================
 
 def read_hsd_header(file_path):
 
-    """
-    Membaca header HSD.
+    blocks = {}
 
-    Fokus utama:
-    - Block #1
-    - Block #2
-    - Block #7
-    - Block #8
+    with open(file_path, "rb") as file_obj:
 
-    Block #7 digunakan untuk validasi segment sequence
-    dan First Line Number.
-    """
+        prefix = read_exact(file_obj, 3)
 
-    result = {}
-
-    with bz2.open(file_path, "rb") as stream:
-
-        block1 = stream.read(282)
-
-        if len(block1) != 282:
-
+        if prefix[0] != 1:
             raise ValueError(
-                "Block #1 tidak lengkap."
+                "File tidak dimulai dengan HSD Block #1."
             )
 
-        if block1[0] != 1:
+        block_length = struct.unpack(
+            "<H",
+            prefix[1:3]
+        )[0]
 
+        if block_length < 230:
             raise ValueError(
-                "Header pertama bukan Block #1."
+                "Panjang HSD Block #1 tidak valid."
             )
 
-        byte_order = get_byte_order(block1[5])
-
-        block1_length = int.from_bytes(
-
-            block1[1:3],
-
-            byteorder=byte_order
-
+        block1 = (
+            prefix
+            + read_exact(
+                file_obj,
+                block_length - 3
+            )
         )
 
-        total_blocks = int.from_bytes(
+        byte_order = block1[5]
 
-            block1[3:5],
+        if byte_order == 0:
+            endian = "<"
+            endian_name = "Little Endian"
 
-            byteorder=byte_order
+        elif byte_order == 1:
+            endian = ">"
+            endian_name = "Big Endian"
 
+        else:
+            raise ValueError(
+                "Byte order HSD tidak dikenal."
+            )
+
+        total_blocks = unpack_value(
+            endian,
+            "H",
+            block1[3:5]
         )
 
-        if block1_length < 282:
-
+        if not 7 <= total_blocks <= 20:
             raise ValueError(
-                "Panjang Block #1 tidak valid."
+                f"Jumlah block tidak valid: {total_blocks}"
             )
 
-        if total_blocks < 7 or total_blocks > 20:
+        blocks[1] = block1
 
-            raise ValueError(
-                f"Jumlah header block tidak wajar: {total_blocks}"
+        for expected_number in range(
+            2,
+            total_blocks + 1
+        ):
+
+            prefix = read_exact(
+                file_obj,
+                3
             )
-
-        if block1_length > 282:
-
-            extra = stream.read(
-                block1_length - 282
-            )
-
-            if len(extra) != block1_length - 282:
-
-                raise ValueError(
-                    "Ekstensi Block #1 tidak lengkap."
-                )
-
-        result["Byte Order"] = byte_order
-
-        result["Total Header Block"] = total_blocks
-
-        result["Block #1 Length"] = block1_length
-
-        blocks = {}
-
-        for _ in range(total_blocks - 1):
-
-            prefix = stream.read(3)
-
-            if len(prefix) != 3:
-
-                raise ValueError(
-                    "Header block terpotong."
-                )
 
             block_number = prefix[0]
 
-            block_length = int.from_bytes(
-
-                prefix[1:3],
-
-                byteorder=byte_order
-
+            block_size = unpack_value(
+                endian,
+                "H",
+                prefix[1:3]
             )
 
-            if block_length < 3:
+            if block_number != expected_number:
 
                 raise ValueError(
-                    f"Block #{block_number} memiliki panjang tidak valid."
+                    f"Urutan block tidak sesuai. "
+                    f"Diharapkan #{expected_number}, "
+                    f"ditemukan #{block_number}."
                 )
 
-            payload = stream.read(
-                block_length - 3
-            )
-
-            if len(payload) != block_length - 3:
+            if block_size < 3:
 
                 raise ValueError(
-                    f"Block #{block_number} tidak lengkap."
+                    f"Panjang block #{block_number} tidak valid."
                 )
 
-            blocks[block_number] = prefix + payload
-
-    # --------------------------------------------------------
-    # BLOCK #2
-    # --------------------------------------------------------
-
-    if 2 in blocks:
-
-        block = blocks[2]
-
-        if len(block) >= 11:
-
-            result["Columns"] = int.from_bytes(
-
-                block[3:7],
-
-                byteorder=byte_order
-
+            blocks[block_number] = (
+                prefix
+                + read_exact(
+                    file_obj,
+                    block_size - 3
+                )
             )
 
-            result["Lines Per Segment"] = int.from_bytes(
+    for required in [1, 2, 3, 7]:
 
-                block[7:11],
+        if required not in blocks:
 
-                byteorder=byte_order
-
+            raise ValueError(
+                f"HSD Block #{required} tidak ditemukan."
             )
 
-    # --------------------------------------------------------
-    # BLOCK #7
-    # --------------------------------------------------------
+    b1 = blocks[1]
+    b2 = blocks[2]
+    b3 = blocks[3]
+    b7 = blocks[7]
 
-    if 7 in blocks:
+    if len(b1) < 230:
+        raise ValueError("Block #1 tidak lengkap.")
 
-        block = blocks[7]
+    if len(b2) < 10:
+        raise ValueError("Block #2 tidak lengkap.")
 
-        result["Block 7 Length"] = int.from_bytes(
+    if len(b3) < 83:
+        raise ValueError("Block #3 tidak lengkap.")
 
-            block[1:3],
+    if len(b7) < 7:
+        raise ValueError("Block #7 tidak lengkap.")
 
-            byteorder=byte_order
+    nav = {
 
+        "satellite": safe_text(b1[6:22]),
+
+        "processing_center": safe_text(b1[22:38]),
+
+        "area": safe_text(b1[38:42]),
+
+        "byte_order": endian_name,
+
+        "endian": endian,
+
+        "total_blocks": total_blocks,
+
+        "total_header_length":
+            unpack_value(
+                endian,
+                "I",
+                b1[226:230]
+            ),
+
+        "bits_per_pixel":
+            unpack_value(
+                endian,
+                "H",
+                b2[3:5]
+            ),
+
+        "columns":
+            unpack_value(
+                endian,
+                "H",
+                b2[5:7]
+            ),
+
+        "lines":
+            unpack_value(
+                endian,
+                "H",
+                b2[7:9]
+            ),
+
+        "compression_flag": b2[9],
+
+        "projection_length":
+            unpack_value(
+                endian,
+                "H",
+                b3[1:3]
+            ),
+
+        "sub_lon":
+            unpack_value(
+                endian,
+                "d",
+                b3[3:11]
+            ),
+
+        "cfac":
+            unpack_value(
+                endian,
+                "i",
+                b3[11:15]
+            ),
+
+        "lfac":
+            unpack_value(
+                endian,
+                "i",
+                b3[15:19]
+            ),
+
+        "coff":
+            unpack_value(
+                endian,
+                "f",
+                b3[19:23]
+            ),
+
+        "loff":
+            unpack_value(
+                endian,
+                "f",
+                b3[23:27]
+            ),
+
+        "rs":
+            unpack_value(
+                endian,
+                "d",
+                b3[27:35]
+            ),
+
+        "req":
+            unpack_value(
+                endian,
+                "d",
+                b3[35:43]
+            ),
+
+        "rpol":
+            unpack_value(
+                endian,
+                "d",
+                b3[43:51]
+            ),
+
+        "eccentricity_squared":
+            unpack_value(
+                endian,
+                "d",
+                b3[51:59]
+            ),
+
+        "polar_ratio_squared":
+            unpack_value(
+                endian,
+                "d",
+                b3[59:67]
+            ),
+
+        "equatorial_ratio_squared":
+            unpack_value(
+                endian,
+                "d",
+                b3[67:75]
+            ),
+
+        "sd_coefficient":
+            unpack_value(
+                endian,
+                "d",
+                b3[75:83]
+            ),
+
+        "segment_length":
+            unpack_value(
+                endian,
+                "H",
+                b7[1:3]
+            ),
+
+        "total_segments": b7[3],
+
+        "segment_sequence": b7[4],
+
+        "first_line_number":
+            unpack_value(
+                endian,
+                "H",
+                b7[5:7]
+            ),
+
+        "blocks": blocks
+    }
+
+    if nav["columns"] <= 0:
+        raise ValueError("Jumlah kolom tidak valid.")
+
+    if nav["lines"] <= 0:
+        raise ValueError("Jumlah baris tidak valid.")
+
+    if nav["cfac"] == 0 or nav["lfac"] == 0:
+        raise ValueError("CFAC/LFAC tidak valid.")
+
+    if not (
+        nav["rs"] > nav["req"] > nav["rpol"] > 0
+    ):
+        raise ValueError(
+            "Parameter radius satelit/Bumi tidak valid."
         )
 
-        if len(block) >= 7:
-
-            result["Total Segments"] = block[3]
-
-            result["Sequence"] = block[4]
-
-            result["First Line"] = int.from_bytes(
-
-                block[5:7],
-
-                byteorder=byte_order
-
-            )
-
-    # --------------------------------------------------------
-    # BLOCK #8
-    # --------------------------------------------------------
-
-    if 8 in blocks:
-
-        block = blocks[8]
-
-        result["Block 8 Length"] = int.from_bytes(
-
-            block[1:3],
-
-            byteorder=byte_order
-
-        )
-
-        result["Block 8 Available"] = True
-
-    else:
-
-        result["Block 8 Available"] = False
-
-    return result
+    return nav
 
 
 # ============================================================
-# NOAA S3 LISTING
+# NOAA S3 LISTING WITH PAGINATION
 # ============================================================
 
-def get_noaa_segments(observation_date, observation_time):
+def get_noaa_segments(observation_time):
 
     prefix = (
-
-        "AHI-L1b-FLDK/"
-
-        f"{observation_date:%Y/%m/%d}/"
-
-        f"{observation_time}/"
-
+        f"AHI-L1b-FLDK/"
+        f"{observation_time.year:04d}/"
+        f"{observation_time.month:02d}/"
+        f"{observation_time.day:02d}/"
+        f"{observation_time.strftime('%H%M')}/"
     )
 
     namespace = {
-
         "s3": "http://s3.amazonaws.com/doc/2006-03-01/"
-
     }
 
-    all_keys = []
+    keys = []
 
-    continuation_token = None
+    token = None
 
     session = requests.Session()
 
     while True:
 
         params = {
-
             "list-type": "2",
-
             "prefix": prefix
-
         }
 
-        if continuation_token:
-
-            params["continuation-token"] = continuation_token
+        if token:
+            params["continuation-token"] = token
 
         response = session.get(
-
-            S3_BASE,
-
+            NOAA_URL,
             params=params,
-
             timeout=REQUEST_TIMEOUT
-
         )
 
         response.raise_for_status()
 
-        root = ET.fromstring(response.content)
-
-        contents = root.findall(
-
-            "s3:Contents",
-
-            namespace
-
-        )
-
-        for item in contents:
-
-            key = item.findtext(
-
-                "s3:Key",
-
-                default="",
-
-                namespaces=namespace
-
-            )
-
-            if (
-
-                key.endswith(".DAT.bz2")
-
-                and BAND_MARKER in key
-
-            ):
-
-                all_keys.append(key)
-
-        truncated = root.findtext(
-
-            "s3:IsTruncated",
-
-            default="false",
-
-            namespaces=namespace
-
-        )
-
-        continuation_token = root.findtext(
-
-            "s3:NextContinuationToken",
-
-            default=None,
-
-            namespaces=namespace
-
-        )
-
-        if truncated.lower() != "true":
-
-            break
-
-        if not continuation_token:
-
-            break
-
-    return sorted(set(all_keys))
-
-
-# ============================================================
-# DOWNLOAD SEGMENT
-# ============================================================
-
-def download_segment(key, folder):
-
-    filename = key.rsplit("/", 1)[-1]
-
-    destination = Path(folder) / filename
-
-    if not destination.exists():
-
-        response = requests.get(
-
-            S3_BASE + key,
-
-            timeout=180
-
-        )
-
-        response.raise_for_status()
-
-        destination.write_bytes(
+        root = ElementTree.fromstring(
             response.content
         )
 
-    return str(destination)
+        for item in root.findall(
+            ".//s3:Contents",
+            namespace
+        ):
+
+            key = item.findtext(
+                "s3:Key",
+                namespaces=namespace
+            )
+
+            if (
+                key
+                and "_B13_FLDK_R20_S" in key
+                and key.endswith(".DAT.bz2")
+            ):
+
+                keys.append(key)
+
+        truncated = root.findtext(
+            "s3:IsTruncated",
+            default="false",
+            namespaces=namespace
+        )
+
+        token = root.findtext(
+            "s3:NextContinuationToken",
+            default=None,
+            namespaces=namespace
+        )
+
+        if truncated.lower() != "true":
+            break
+
+        if not token:
+            raise RuntimeError(
+                "NOAA S3 menyatakan listing terpotong "
+                "tetapi continuation token tidak tersedia."
+            )
+
+    return sorted(set(keys))
 
 
 # ============================================================
-# AMBIL NOMOR SEGMENT DARI NAMA FILE
+# DOWNLOAD AND DECOMPRESS
 # ============================================================
 
-def get_filename_sequence(filename):
+def download_hsd(key, folder):
+
+    filename = key.rsplit("/", 1)[-1]
+
+    compressed_path = os.path.join(
+        folder,
+        filename
+    )
+
+    raw_filename = filename.replace(
+        ".DAT.bz2",
+        ".DAT"
+    )
+
+    raw_path = os.path.join(
+        folder,
+        raw_filename
+    )
+
+    response = requests.get(
+        NOAA_URL + key,
+        timeout=REQUEST_TIMEOUT
+    )
+
+    response.raise_for_status()
+
+    with open(compressed_path, "wb") as output:
+
+        output.write(
+            response.content
+        )
+
+    with bz2.open(
+        compressed_path,
+        "rb"
+    ) as source:
+
+        with open(
+            raw_path,
+            "wb"
+        ) as destination:
+
+            while True:
+
+                chunk = source.read(
+                    1024 * 1024
+                )
+
+                if not chunk:
+                    break
+
+                destination.write(chunk)
+
+    return raw_path, compressed_path
+
+
+# ============================================================
+# SEGMENT NUMBER FROM FILENAME
+# ============================================================
+
+def segment_sequence_from_key(key):
 
     match = re.search(
-
         r"_S(\d{2})(\d{2})\.DAT\.bz2$",
-
-        filename
-
+        key
     )
 
     if not match:
-
         return None
 
-    return (
-
-        int(match.group(1)) * 100
-
-        + int(match.group(2))
-
-    )
+    return int(match.group(1))
 
 
 # ============================================================
-# VALIDASI SELURUH SEGMENT
+# CHECK NAVIGATION CONSISTENCY
 # ============================================================
 
-def validate_all_segments(paths):
+def compare_navigation(reference, target):
+
+    comparisons = {
+
+        "Columns": (
+            reference["columns"]
+            == target["columns"]
+        ),
+
+        "CFAC": (
+            reference["cfac"]
+            == target["cfac"]
+        ),
+
+        "LFAC": (
+            reference["lfac"]
+            == target["lfac"]
+        ),
+
+        "COFF": (
+            abs(
+                reference["coff"]
+                - target["coff"]
+            ) < 1e-5
+        ),
+
+        "LOFF": (
+            abs(
+                reference["loff"]
+                - target["loff"]
+            ) < 1e-5
+        ),
+
+        "Sub Longitude": (
+            abs(
+                reference["sub_lon"]
+                - target["sub_lon"]
+            ) < 1e-8
+        ),
+
+        "Satellite": (
+            reference["satellite"].strip()
+            == target["satellite"].strip()
+        ),
+
+        "Area": (
+            reference["area"].strip()
+            == target["area"].strip()
+        )
+    }
+
+    return comparisons
+
+
+# ============================================================
+# VALIDATE ALL SEGMENTS
+# ============================================================
+
+def validate_all_segments(keys, folder):
 
     records = []
 
+    raw_paths = []
+
     errors = []
 
-    for path in paths:
+    reference_nav = None
+
+    progress = st.progress(
+        0,
+        text="Mengunduh dan memeriksa header segmen..."
+    )
+
+    for index, key in enumerate(
+        keys,
+        start=1
+    ):
+
+        filename = key.rsplit("/", 1)[-1]
 
         try:
 
-            metadata = read_hsd_header(path)
-
-            metadata["Filename"] = Path(path).name
-
-            metadata["Filename Sequence"] = (
-                get_filename_sequence(
-                    Path(path).name
-                )
+            raw_path, compressed_path = download_hsd(
+                key,
+                folder
             )
 
-            records.append(metadata)
+            raw_paths.append(raw_path)
+
+            nav = read_hsd_header(
+                raw_path
+            )
+
+            filename_sequence = (
+                segment_sequence_from_key(key)
+            )
+
+            if reference_nav is None:
+                reference_nav = nav
+
+            nav_checks = compare_navigation(
+                reference_nav,
+                nav
+            )
+
+            navigation_ok = all(
+                nav_checks.values()
+            )
+
+            sequence_ok = (
+                filename_sequence
+                == nav["segment_sequence"]
+            )
+
+            records.append({
+
+                "Filename": filename,
+
+                "Filename Sequence": filename_sequence,
+
+                "Block #7 Sequence": nav["segment_sequence"],
+
+                "Total Segments": nav["total_segments"],
+
+                "First Line": nav["first_line_number"],
+
+                "Lines Per Segment": nav["lines"],
+
+                "Columns": nav["columns"],
+
+                "Block #7 Length": nav["segment_length"],
+
+                "Total Header Blocks": nav["total_blocks"],
+
+                "Byte Order": nav["byte_order"],
+
+                "Sequence Match": sequence_ok,
+
+                "Navigation Match": navigation_ok,
+
+                "Status": (
+                    "OK"
+                    if sequence_ok and navigation_ok
+                    else "CHECK"
+                ),
+
+                "Navigation Checks": nav_checks
+
+            })
 
         except Exception as error:
 
-            errors.append(
+            errors.append({
 
-                f"{Path(path).name}: {error}"
+                "Filename": filename,
 
-            )
+                "Error": str(error)
 
-    if not records:
+            })
 
-        raise RuntimeError(
-            "Tidak ada header segmen berhasil dibaca."
+        progress.progress(
+            int(index * 100 / len(keys)),
+            text=f"Memeriksa segmen {index}/{len(keys)}"
         )
 
-    frame = pd.DataFrame(records)
+    progress.empty()
 
-    sequences = [
-
-        int(x)
-
-        for x in frame.get(
-
-            "Sequence",
-
-            pd.Series(dtype="float")
-
-        ).dropna()
-
-    ]
-
-    first_lines = [
-
-        int(x)
-
-        for x in frame.get(
-
-            "First Line",
-
-            pd.Series(dtype="float")
-
-        ).dropna()
-
-    ]
-
-    total_segments = [
-
-        int(x)
-
-        for x in frame.get(
-
-            "Total Segments",
-
-            pd.Series(dtype="float")
-
-        ).dropna()
-
-    ]
-
-    expected = (
-
-        max(total_segments)
-
-        if total_segments
-
-        else None
-
-    )
-
-    sequence_complete = False
-
-    if expected is not None:
-
-        sequence_complete = (
-
-            sorted(set(sequences))
-
-            == list(range(1, expected + 1))
-
-        )
-
-    summary = {
-
-        "File ditemukan": len(paths),
-
-        "Header berhasil dibaca": len(records),
-
-        "Sequence unik": len(set(sequences)),
-
-        "Total segmen Block #7": expected,
-
-        "First Line tersedia": len(first_lines),
-
-        "First Line berurutan": (
-
-            first_lines == sorted(first_lines)
-
-            if len(first_lines) > 1
-
-            else None
-
-        ),
-
-        "Sequence lengkap": sequence_complete
-
-    }
-
-    return frame, summary, errors
+    return records, raw_paths, errors
 
 
 # ============================================================
-# SATPY GEOLOCATION ENGINE
+# SATPY VALIDATION
 # ============================================================
 
-def run_satpy_validation(paths):
+def run_satpy_validation(raw_paths):
 
     from satpy import Scene
 
+    if not raw_paths:
+        raise RuntimeError(
+            "Tidak ada file HSD untuk Satpy."
+        )
+
     scene = Scene(
-
-        filenames=paths,
-
+        filenames=raw_paths,
         reader="ahi_hsd"
-
     )
 
     scene.load(["B13"])
@@ -688,54 +798,57 @@ def run_satpy_validation(paths):
     area = dataset.attrs.get("area")
 
     if area is None:
-
         raise RuntimeError(
             "Satpy tidak menyediakan AreaDefinition."
         )
 
-    height = dataset.shape[-2]
+    height = int(dataset.shape[-2])
 
-    width = dataset.shape[-1]
+    width = int(dataset.shape[-1])
 
     results = []
 
     for point in LANDMARKS:
 
         cols, rows = area.get_array_coordinates_from_lonlat(
-
-            point["Longitude"],
-
-            point["Latitude"]
-
+            point["lon"],
+            point["lat"]
         )
 
-        col = float(cols)
+        col = float(np.asarray(cols).squeeze())
 
-        row = float(rows)
+        row = float(np.asarray(rows).squeeze())
 
         inside = (
-
-            0 <= col < width
-
+            math.isfinite(col)
+            and math.isfinite(row)
+            and 0 <= col < width
             and 0 <= row < height
-
         )
 
         results.append({
 
-            "Lokasi": point["Nama"],
+            "Lokasi": point["name"],
 
-            "Latitude": point["Latitude"],
+            "Latitude": point["lat"],
 
-            "Longitude": point["Longitude"],
+            "Longitude": point["lon"],
 
             "Satpy Column 0-based": col,
 
             "Satpy Row 0-based": row,
 
-            "Column Rounded": int(round(col)),
+            "Column Rounded": (
+                int(round(col))
+                if math.isfinite(col)
+                else None
+            ),
 
-            "Row Rounded": int(round(row)),
+            "Row Rounded": (
+                int(round(row))
+                if math.isfinite(row)
+                else None
+            ),
 
             "Dalam Raster": inside
 
@@ -748,27 +861,17 @@ def run_satpy_validation(paths):
         "Raster Height": height,
 
         "Area ID": getattr(
-
             area,
-
             "area_id",
-
             "Tidak tersedia"
-
         ),
 
         "CRS": str(
-
             getattr(
-
                 area,
-
                 "crs",
-
                 "Tidak tersedia"
-
             )
-
         )
 
     }
@@ -777,84 +880,62 @@ def run_satpy_validation(paths):
 
 
 # ============================================================
-# PERBANDINGAN DENGAN BASELINE V4.6.3
+# V4.6.3 COMPARISON
 # ============================================================
 
-def compare_v463_with_satpy(
+def compare_v463(landmark_df, observation_datetime):
 
-    landmark_frame,
+    expected_datetime = (
+        V463_BASELINE["date"] + " " +
+        V463_BASELINE["time"]
+    )
 
-    observation_date,
+    current_datetime = (
+        observation_datetime.strftime("%Y-%m-%d %H%M")
+    )
 
-    observation_time
-
-):
-
-    if (
-
-        observation_date.strftime("%Y-%m-%d")
-
-        != V463_BASELINE["Tanggal"]
-
-        or observation_time != V463_BASELINE["Waktu"]
-
-    ):
-
+    if current_datetime != expected_datetime:
         return None
 
-    muria = landmark_frame[
-
-        landmark_frame["Lokasi"] == "Gunung Muria"
-
+    muria = landmark_df[
+        landmark_df["Lokasi"] == "Gunung Muria"
     ]
 
     if muria.empty:
-
         return None
 
     satpy = muria.iloc[0]
 
-    # V4.6.3 CSV menggunakan indeks piksel HSD 1-based.
-    # Satpy mengembalikan koordinat array 0-based.
+    # Baseline V4.6.3 menggunakan koordinat HSD.
+    # Satpy menghasilkan koordinat array 0-based.
     #
-    # Konversi ini adalah asumsi konvensi indeks yang harus
-    # diverifikasi sebelum menyimpulkan akurasi.
+    # Pengurangan satu piksel merupakan asumsi konvensi
+    # indeks dan harus diperiksa saat interpretasi.
 
     hsd_col = (
-
-        V463_BASELINE["Global_Column"] - 1
-
+        V463_BASELINE["global_column"] - 1.0
     )
 
     hsd_row = (
-
-        V463_BASELINE["Global_Row"] - 1
-
+        V463_BASELINE["global_row"] - 1.0
     )
 
     satpy_col = float(
-
         satpy["Satpy Column 0-based"]
-
     )
 
     satpy_row = float(
-
         satpy["Satpy Row 0-based"]
-
     )
 
     delta_col = satpy_col - hsd_col
 
     delta_row = satpy_row - hsd_row
 
-    delta_distance = (
-
-        delta_col ** 2
-
-        + delta_row ** 2
-
-    ) ** 0.5
+    pixel_distance = math.hypot(
+        delta_col,
+        delta_row
+    )
 
     return pd.DataFrame([{
 
@@ -870,39 +951,47 @@ def compare_v463_with_satpy(
 
         "Delta Row Pixel": delta_row,
 
-        "Total Pixel Difference": delta_distance
+        "Total Pixel Difference": pixel_distance
 
     }])
 
 
 # ============================================================
-# DASHBOARD
+# SEGMENT FIRST LINE VALIDATION
 # ============================================================
 
-st.title(
+def validate_first_line(records):
 
-    "🛰️ MURIA TWILIGHT WATCH V4.7.0"
+    valid_records = [
+        item
+        for item in records
+        if item["Status"] == "OK"
+    ]
 
-)
+    ordered = sorted(
+        valid_records,
+        key=lambda item: item["Block #7 Sequence"]
+    )
 
-st.caption(
+    if len(ordered) < 2:
+        return None, pd.DataFrame(ordered)
 
-    "Independent Geolocation Validation"
+    first_lines = [
+        item["First Line"]
+        for item in ordered
+    ]
 
-)
+    differences = [
+        first_lines[i + 1] - first_lines[i]
+        for i in range(len(first_lines) - 1)
+    ]
 
-st.markdown(
+    result = all(
+        difference > 0
+        for difference in differences
+    )
 
-    """
-
-    **Himawari-9 B13 Satellite Navigation Validation**
-
-    Pengujian metadata HSD, segment sequence, dan koordinat
-    geografis menggunakan Satpy/Pyresample.
-
-    """
-
-)
+    return result, pd.DataFrame(ordered)
 
 
 # ============================================================
@@ -913,245 +1002,114 @@ with st.sidebar:
 
     st.header("Pengaturan Observasi")
 
-    selected_date = st.date_input(
-
+    observation_date = st.date_input(
         "Tanggal UTC",
-
-        value=dt.date(2026, 12, 27)
-
+        value=datetime(2026, 12, 27).date()
     )
 
-    time_options = [
-
-        f"{hour:02d}{minute:02d}"
-
-        for hour in range(24)
-
-        for minute in (0, 10, 20, 30, 40, 50)
-
-    ]
-
-    selected_time = st.selectbox(
-
+    observation_time = st.time_input(
         "Waktu UTC",
-
-        time_options,
-
-        index=99
-
+        value=datetime.strptime(
+            "16:30",
+            "%H:%M"
+        ).time()
     )
 
-    st.markdown("---")
+    st.divider()
 
     st.write("Satellite: Himawari-9")
-
     st.write("Area: FLDK")
-
     st.write("Band: B13")
-
     st.write("Resolution: R20")
 
-    st.markdown("---")
+    st.divider()
 
-    start = st.button(
-
-        "JALANKAN VALIDASI V4.7",
-
+    run_button = st.button(
+        "🚀 JALANKAN VALIDASI V4.7.1",
         type="primary",
-
         use_container_width=True
-
     )
 
 
 # ============================================================
-# INFORMASI BASELINE
+# BASELINE
 # ============================================================
 
 with st.expander("Baseline V4.6.3 - Gunung Muria"):
 
-    st.json({
-
-        "Latitude": V463_BASELINE["Latitude"],
-
-        "Longitude": V463_BASELINE["Longitude"],
-
-        "Global Row": V463_BASELINE["Global_Row"],
-
-        "Global Column": V463_BASELINE["Global_Column"],
-
-        "Target Segment": V463_BASELINE["Target_Segment"],
-
-        "First Line": V463_BASELINE["First_Line"]
-
-    })
+    st.json(V463_BASELINE)
 
 
 # ============================================================
-# PROSES VALIDASI
+# MAIN PROCESS
 # ============================================================
 
-if start:
+if run_button:
 
-    try:
+    observation_datetime = datetime.combine(
+        observation_date,
+        observation_time
+    ).replace(tzinfo=timezone.utc)
 
-        observation_label = (
+    with tempfile.TemporaryDirectory(
+        prefix="muria_v471_"
+    ) as temp_dir:
 
-            f"{selected_date:%Y-%m-%d} "
-
-            f"{selected_time[:2]}:"
-
-            f"{selected_time[2:]} UTC"
-
-        )
-
-        st.subheader("1. Pencarian Data NOAA")
-
-        with st.spinner(
-
-            "Mengambil daftar segmen B13 dari NOAA S3..."
-
-        ):
-
-            keys = get_noaa_segments(
-
-                selected_date,
-
-                selected_time
-
-            )
-
-        if not keys:
-
-            st.error(
-
-                "Tidak ditemukan file B13 FLDK R20."
-
-            )
-
-            st.stop()
-
-        st.success(
-
-            f"File segmen ditemukan: {len(keys)}"
-
-        )
-
-        # ----------------------------------------------------
-        # TEMPORARY DOWNLOAD
-        # ----------------------------------------------------
-
-        with tempfile.TemporaryDirectory(
-
-            prefix="muria_v47_"
-
-        ) as temp_dir:
-
-            paths = []
-
-            progress = st.progress(
-
-                0,
-
-                text="Mengunduh segmen HSD..."
-
-            )
-
-            for index, key in enumerate(
-
-                keys,
-
-                start=1
-
-            ):
-
-                path = download_segment(
-
-                    key,
-
-                    temp_dir
-
-                )
-
-                paths.append(path)
-
-                progress.progress(
-
-                    int(index * 100 / len(keys)),
-
-                    text=(
-
-                        f"Mengunduh segmen "
-
-                        f"{index}/{len(keys)}"
-
-                    )
-
-                )
-
-            progress.empty()
+        try:
 
             # ------------------------------------------------
-            # HEADER VALIDATION
+            # NOAA LISTING
             # ------------------------------------------------
 
-            st.subheader(
-
-                "2. Validasi Metadata Seluruh Segmen"
-
-            )
+            st.header("1. Pencarian Data NOAA")
 
             with st.spinner(
-
-                "Membaca Block #7 seluruh segmen..."
-
+                "Mengambil daftar file dari NOAA S3..."
             ):
 
-                segment_frame, summary, errors = (
-
-                    validate_all_segments(paths)
-
+                keys = get_noaa_segments(
+                    observation_datetime
                 )
 
-            col1, col2, col3 = st.columns(3)
-
-            col1.metric(
-
-                "File ditemukan",
-
-                summary["File ditemukan"]
-
+            st.metric(
+                "File Segmen Ditemukan",
+                len(keys)
             )
 
-            col2.metric(
+            if not keys:
 
-                "Header berhasil dibaca",
+                st.error(
+                    "Tidak ditemukan file Himawari-9 B13 FLDK R20."
+                )
 
-                summary["Header berhasil dibaca"]
+                st.stop()
 
+            # ------------------------------------------------
+            # SEGMENT VALIDATION
+            # ------------------------------------------------
+
+            st.header(
+                "2. Validasi Metadata Seluruh Segmen"
             )
 
-            col3.metric(
-
-                "Sequence unik",
-
-                summary["Sequence unik"]
-
+            records, raw_paths, errors = (
+                validate_all_segments(
+                    keys,
+                    temp_dir
+                )
             )
 
-            st.json(summary)
+            if records:
 
-            display_columns = [
+                segment_df = pd.DataFrame(records)
 
-                column
-
-                for column in [
+                display_columns = [
 
                     "Filename",
 
                     "Filename Sequence",
 
-                    "Sequence",
+                    "Block #7 Sequence",
 
                     "Total Segments",
 
@@ -1161,309 +1119,408 @@ if start:
 
                     "Columns",
 
-                    "Block 7 Length",
+                    "Block #7 Length",
 
-                    "Block 8 Length",
+                    "Total Header Blocks",
 
-                    "Byte Order"
+                    "Sequence Match",
+
+                    "Navigation Match",
+
+                    "Status"
 
                 ]
 
-                if column in segment_frame.columns
-
-            ]
-
-            st.dataframe(
-
-                segment_frame[display_columns],
-
-                use_container_width=True,
-
-                hide_index=True
-
-            )
-
-            if errors:
-
-                with st.expander(
-
-                    f"Kesalahan Header ({len(errors)})"
-
-                ):
-
-                    st.code(
-
-                        "\n".join(errors)
-
-                    )
-
-            complete = (
-
-                summary["Total segmen Block #7"] is not None
-
-                and summary["Header berhasil dibaca"]
-
-                == summary["Total segmen Block #7"]
-
-                and summary["Sequence lengkap"]
-
-            )
-
-            if complete:
-
-                st.success(
-
-                    "Pemeriksaan jumlah segmen dan sequence konsisten."
-
+                st.dataframe(
+                    segment_df[display_columns],
+                    use_container_width=True,
+                    hide_index=True
                 )
 
             else:
 
-                st.warning(
-
-                    "Kelengkapan seluruh segmen belum dapat dipastikan."
-
+                st.error(
+                    "Belum ada header segmen berhasil dibaca."
                 )
 
             # ------------------------------------------------
-            # SATPY VALIDATION
+            # ERROR DIAGNOSTICS
             # ------------------------------------------------
 
-            st.subheader(
+            if errors:
 
-                "3. Validasi Geolokasi Menggunakan Satpy"
+                st.error(
+                    f"{len(errors)} segmen gagal diperiksa."
+                )
 
+                error_df = pd.DataFrame(errors)
+
+                st.dataframe(
+                    error_df,
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+            # ------------------------------------------------
+            # SEGMENT SUMMARY
+            # ------------------------------------------------
+
+            st.header(
+                "3. Ringkasan Validasi Segmen"
+            )
+
+            valid_count = sum(
+                item["Status"] == "OK"
+                for item in records
+            )
+
+            col1, col2, col3 = st.columns(3)
+
+            col1.metric(
+                "Header Berhasil",
+                len(records)
+            )
+
+            col2.metric(
+                "Header Gagal",
+                len(errors)
+            )
+
+            col3.metric(
+                "Sequence dan Navigasi OK",
+                valid_count
+            )
+
+            expected_total = None
+
+            if records:
+
+                totals = set(
+                    item["Total Segments"]
+                    for item in records
+                )
+
+                if len(totals) == 1:
+                    expected_total = next(iter(totals))
+
+            sequence_complete = False
+
+            if expected_total is not None:
+
+                actual_sequences = sorted(
+                    set(
+                        item["Block #7 Sequence"]
+                        for item in records
+                    )
+                )
+
+                sequence_complete = (
+                    actual_sequences
+                    == list(
+                        range(1, expected_total + 1)
+                    )
+                )
+
+            st.write(
+                "Total segmen menurut Block #7:",
+                expected_total
+            )
+
+            st.write(
+                "Sequence lengkap:",
+                sequence_complete
+            )
+
+            first_line_result, ordered_df = (
+                validate_first_line(records)
+            )
+
+            st.write(
+                "First Line Number meningkat:",
+                first_line_result
+            )
+
+            if not records:
+
+                st.stop()
+
+            # ------------------------------------------------
+            # NAVIGATION CONSISTENCY
+            # ------------------------------------------------
+
+            st.header(
+                "4. Konsistensi Metadata Navigasi"
+            )
+
+            reference = records[0]
+
+            nav_summary = []
+
+            for item in records:
+
+                nav_summary.append({
+
+                    "File": item["Filename"],
+
+                    "Sequence Match": item["Sequence Match"],
+
+                    "Navigation Match": item["Navigation Match"],
+
+                    "Status": item["Status"]
+
+                })
+
+            st.dataframe(
+                pd.DataFrame(nav_summary),
+                use_container_width=True,
+                hide_index=True
+            )
+
+            # ------------------------------------------------
+            # SATPY
+            # ------------------------------------------------
+
+            st.header(
+                "5. Independent Geolocation Validation - Satpy"
             )
 
             try:
 
                 with st.spinner(
-
-                    "Memuat seluruh segmen menggunakan Satpy..."
-
+                    "Satpy sedang memuat data B13..."
                 ):
 
-                    satpy_metadata, landmark_frame = (
-
-                        run_satpy_validation(paths)
-
+                    satpy_metadata, landmark_df = (
+                        run_satpy_validation(raw_paths)
                     )
 
                 st.success(
-
-                    "Satpy berhasil memuat data B13."
-
+                    "Satpy berhasil memproses data B13."
                 )
 
-                st.write("Informasi Raster Satpy")
+                st.write(
+                    "Informasi Raster"
+                )
 
                 st.json(satpy_metadata)
 
-                st.write("Koordinat Landmark")
+                st.write(
+                    "Koordinat Landmark"
+                )
 
                 st.dataframe(
-
-                    landmark_frame,
-
+                    landmark_df,
                     use_container_width=True,
-
                     hide_index=True
-
                 )
-
-                # ------------------------------------------------
-                # CSV EXPORT
-                # ------------------------------------------------
 
                 st.download_button(
+                    "⬇️ DOWNLOAD CSV LANDMARK SATPY",
 
-                    "UNDUH CSV KOORDINAT LANDMARK",
-
-                    landmark_frame.to_csv(
-
+                    data=landmark_df.to_csv(
                         index=False
-
                     ).encode("utf-8-sig"),
 
-                    file_name="muria_v47_landmarks.csv",
+                    file_name="muria_v471_satpy_landmarks.csv",
 
                     mime="text/csv"
-
                 )
 
-                # ------------------------------------------------
-                # V4.6.3 COMPARISON
-                # ------------------------------------------------
+                # --------------------------------------------
+                # V463 COMPARISON
+                # --------------------------------------------
 
-                st.subheader(
-
-                    "4. Perbandingan Dengan V4.6.3"
-
+                st.header(
+                    "6. Perbandingan Koordinat V4.6.3"
                 )
 
-                comparison = compare_v463_with_satpy(
-
-                    landmark_frame,
-
-                    selected_date,
-
-                    selected_time
-
+                comparison_df = compare_v463(
+                    landmark_df,
+                    observation_datetime
                 )
 
-                if comparison is not None:
+                if comparison_df is not None:
 
                     st.dataframe(
-
-                        comparison,
-
+                        comparison_df,
                         use_container_width=True,
-
                         hide_index=True
-
                     )
 
-                    st.caption(
-
-                        "Selisih dihitung dengan asumsi koordinat global "
-
-                        "V4.6.3 adalah 1-based dan koordinat array Satpy "
-
-                        "adalah 0-based. Konvensi pusat piksel tetap harus "
-
-                        "diverifikasi sebelum menyimpulkan hasil."
-
+                    st.info(
+                        "Perbandingan ini menggunakan asumsi "
+                        "konversi indeks HSD 1-based ke indeks "
+                        "array Satpy 0-based. Periksa konvensi "
+                        "pusat piksel sebelum menilai selisih."
                     )
 
                 else:
 
                     st.info(
-
-                        "Perbandingan V4.6.3 hanya tersedia untuk "
-
-                        "observasi 27 Desember 2026 pukul 16:30 UTC."
-
+                        "Baseline V4.6.3 tersedia untuk "
+                        "27 Desember 2026 pukul 16:30 UTC."
                     )
 
             except Exception as satpy_error:
 
+                landmark_df = None
+                comparison_df = None
+
                 st.error(
-
-                    "Validasi Satpy gagal."
-
+                    "Proses validasi Satpy gagal."
                 )
 
                 st.exception(satpy_error)
 
-                st.warning(
+            # ------------------------------------------------
+            # CSV SEGMENT REPORT
+            # ------------------------------------------------
 
-                    "Pastikan Satpy, Pyresample, dan reader ahi_hsd "
+            st.header(
+                "7. Ekspor Laporan Segmen"
+            )
 
-                    "tersedia pada environment aplikasi."
+            export_records = []
 
+            for item in records:
+
+                export_records.append({
+
+                    "Filename": item["Filename"],
+
+                    "Filename Sequence": item["Filename Sequence"],
+
+                    "Block #7 Sequence": item["Block #7 Sequence"],
+
+                    "Total Segments": item["Total Segments"],
+
+                    "First Line": item["First Line"],
+
+                    "Lines Per Segment": item["Lines Per Segment"],
+
+                    "Columns": item["Columns"],
+
+                    "Block #7 Length": item["Block #7 Length"],
+
+                    "Sequence Match": item["Sequence Match"],
+
+                    "Navigation Match": item["Navigation Match"],
+
+                    "Status": item["Status"]
+
+                })
+
+            segment_export = pd.DataFrame(
+                export_records
+            )
+
+            st.download_button(
+                "⬇️ DOWNLOAD CSV VALIDASI SEMUA SEGMEN",
+
+                data=segment_export.to_csv(
+                    index=False
+                ).encode("utf-8-sig"),
+
+                file_name="muria_v471_segment_validation.csv",
+
+                mime="text/csv"
+            )
+
+            # ------------------------------------------------
+            # FINAL STATUS
+            # ------------------------------------------------
+
+            st.header(
+                "8. Status Validasi"
+            )
+
+            if (
+                len(records) == len(keys)
+                and not errors
+                and valid_count == len(records)
+                and sequence_complete
+            ):
+
+                st.success(
+                    "Seluruh header berhasil dibaca dan "
+                    "metadata sequence konsisten."
                 )
 
-            # ------------------------------------------------
-            # LIMITATIONS
-            # ------------------------------------------------
+            else:
 
-            st.subheader(
-
-                "5. Status Validasi"
-
-            )
+                st.warning(
+                    "Validasi metadata belum lengkap. "
+                    "Periksa tabel diagnostik."
+                )
 
             st.warning(
-
                 """
+                BATASAN ILMIAH V4.7.1
 
-                V4.7 melakukan pemeriksaan metadata seluruh segmen
+                1. Validasi Block #7 tidak membuktikan
+                   akurasi geolokasi absolut.
 
-                dan menggunakan Satpy sebagai mesin navigasi pembanding.
+                2. Satpy digunakan sebagai pembanding
+                   independen terhadap rumus V4.6.3.
 
-                Namun:
+                3. Perbandingan indeks harus memperhatikan
+                   konvensi pusat piksel dan indeks array.
 
-                1. Block #8 belum diterapkan sebagai koreksi manual.
+                4. Block #8 belum diterapkan sebagai koreksi
+                   navigasi manual.
 
-                2. Validasi GNSS atau titik kontrol survei belum dilakukan.
+                5. Validasi GNSS dan coastline belum dilakukan.
 
-                3. Validasi garis pantai belum dilakukan.
+                6. Raster DN belum didekodekan untuk
+                   pemeriksaan visual landmark.
 
-                4. Selisih piksel perlu diperiksa terhadap konvensi indeks
-
-                   dan pusat piksel.
-
-                5. Round-trip matematis bukan bukti akurasi absolut.
-
+                7. First Line Number diperiksa berdasarkan
+                   metadata aktual, bukan hanya asumsi
+                   jumlah baris per segmen.
                 """
-
             )
 
-    except requests.RequestException as error:
+        except Exception as error:
 
-        st.error(
+            st.error(
+                f"PROSES V4.7.1 GAGAL: {error}"
+            )
 
-            "Koneksi atau pengunduhan NOAA S3 gagal."
-
-        )
-
-        st.exception(error)
-
-    except Exception as error:
-
-        st.error(
-
-            "Terjadi kesalahan pada proses V4.7."
-
-        )
-
-        st.exception(error)
+            st.exception(error)
 
 
 # ============================================================
-# HALAMAN AWAL
+# INITIAL SCREEN
 # ============================================================
 
 else:
 
     st.info(
-
-        "Pilih tanggal dan waktu UTC, kemudian tekan "
-
-        "JALANKAN VALIDASI V4.7."
-
+        "Pilih tanggal dan waktu UTC, kemudian jalankan "
+        "validasi V4.7.1."
     )
 
     st.markdown(
-
         """
+        ### Modul Pengujian
 
-        ### Modul V4.7
-
-        - NOAA Himawari-9 B13 data retrieval.
-        - HSD Block #7 segment validation.
+        - NOAA S3 segment retrieval.
+        - HSD Block #1 sampai Block #11/12.
+        - Block #7 validation.
+        - Segment sequence comparison.
         - First Line Number inspection.
-        - Satpy independent geolocation.
-        - Six geographic landmark tests.
+        - Navigation metadata consistency.
+        - Satpy geolocation.
+        - Six geographic landmarks.
         - V4.6.3 coordinate comparison.
         - CSV diagnostic export.
-
         """
-
     )
 
-    st.markdown(
+st.divider()
 
-        """
-
-        **Versi pembanding:**
-
-        V4.6.3 - HSD Geolocation Engine
-
-        **Versi pengujian:**
-
-        V4.7.0 - Independent Validation
-
-        """
-
-    )
+st.caption(
+    "MURIA TWILIGHT WATCH V4.7.1 "
+    "| Himawari-9 B13 "
+    "| Independent Geolocation Validation"
+)
