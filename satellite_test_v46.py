@@ -12,236 +12,391 @@ from xml.etree import ElementTree
 from pyproj import Geod
 
 # ============================================================
-# MURIA TWILIGHT WATCH V4.6.2
-# Direct HSD geostationary navigation + diagnostics export
+# MURIA TWILIGHT WATCH V4.6.3
+# HSD GEOLOCATION + DIAGNOSTICS EXPORT
 # ============================================================
 
 st.set_page_config(
-    page_title="Muria Twilight Watch V4.6.2",
+    page_title="Muria Twilight Watch V4.6.3",
     page_icon="🛰️",
     layout="wide"
 )
 
 st.title("🛰️ MURIA TWILIGHT WATCH")
-st.subheader("V4.6.2 - GEOLOCATION + EXPORT DIAGNOSTICS")
-st.write(
-    "Navigasi Himawari-9 dihitung langsung "
-    "dari parameter geometri HSD."
-)
+st.subheader("V4.6.3 — HSD GEOLOCATION ENGINE")
+
 st.info(
-    "Round-trip matematis bukan bukti akurasi geografis absolut."
+    "Versi ini menyediakan pemeriksaan header HSD, "
+    "navigasi geostasioner, validasi segmen, "
+    "dan ekspor laporan TXT/CSV."
 )
 
 NOAA_URL = "https://noaa-himawari9.s3.amazonaws.com/"
+
 MURIA_LAT = -6.6689
 MURIA_LON = 110.90442
+
 SCALE = 65536.0
+
+
+# ============================================================
+# GENERAL FUNCTIONS
+# ============================================================
+
+def read_exact(file_obj, length):
+
+    data = file_obj.read(length)
+
+    if len(data) != length:
+        raise ValueError(
+            f"Header tidak lengkap. "
+            f"Diminta {length} byte, diterima {len(data)}."
+        )
+
+    return data
+
+
+def unpack_value(endian, fmt, data):
+
+    return struct.unpack(
+        endian + fmt,
+        data
+    )[0]
+
+
+def safe_text(data):
+
+    return data.decode(
+        "ascii",
+        errors="replace"
+    ).strip(" \x00")
 
 
 # ============================================================
 # HSD HEADER READER
 # ============================================================
 
-def read_exact(f, n):
-    data = f.read(n)
-
-    if len(data) != n:
-        raise ValueError(
-            f"Header tidak lengkap: perlu {n} byte, "
-            f"diterima {len(data)}."
-        )
-
-    return data
-
-
-def unpack(endian, fmt, data):
-    return struct.unpack(endian + fmt, data)[0]
-
-
-def read_hsd_header(path):
+def read_hsd_header(file_path):
 
     blocks = {}
 
-    with open(path, "rb") as f:
+    with open(file_path, "rb") as file_obj:
 
-        p = read_exact(f, 3)
+        prefix = read_exact(file_obj, 3)
 
-        if p[0] != 1:
+        if prefix[0] != 1:
             raise ValueError(
                 "File tidak dimulai dengan HSD Block #1."
             )
 
-        length = struct.unpack("<H", p[1:3])[0]
+        block_length = struct.unpack(
+            "<H",
+            prefix[1:3]
+        )[0]
 
-        if length < 230:
+        if block_length < 230:
             raise ValueError(
-                f"Panjang Block #1 tidak valid: {length}."
+                "Panjang HSD Block #1 tidak valid."
             )
 
-        b1 = p + read_exact(f, length - 3)
+        block1 = (
+            prefix
+            + read_exact(
+                file_obj,
+                block_length - 3
+            )
+        )
 
-        if b1[5] == 0:
+        byte_order = block1[5]
+
+        if byte_order == 0:
             endian = "<"
             endian_name = "Little Endian"
 
-        elif b1[5] == 1:
+        elif byte_order == 1:
             endian = ">"
             endian_name = "Big Endian"
 
         else:
-            raise ValueError("Byte order tidak dikenal.")
+            raise ValueError(
+                "Byte order HSD tidak dikenal."
+            )
 
-        total_blocks = unpack(endian, "H", b1[3:5])
+        total_blocks = unpack_value(
+            endian,
+            "H",
+            block1[3:5]
+        )
 
         if not 7 <= total_blocks <= 20:
             raise ValueError(
-                f"Jumlah header block tidak wajar: {total_blocks}."
+                f"Jumlah block tidak valid: {total_blocks}"
             )
 
-        blocks[1] = b1
+        blocks[1] = block1
 
-        for expected in range(2, total_blocks + 1):
+        # Membaca seluruh header block
+        for expected_number in range(
+            2,
+            total_blocks + 1
+        ):
 
-            p = read_exact(f, 3)
+            prefix = read_exact(
+                file_obj,
+                3
+            )
 
-            number = p[0]
-            size = unpack(endian, "H", p[1:3])
+            block_number = prefix[0]
 
-            if number != expected or size < 3:
+            block_size = unpack_value(
+                endian,
+                "H",
+                prefix[1:3]
+            )
+
+            if block_number != expected_number:
+
                 raise ValueError(
-                    f"Urutan/panjang header block "
-                    f"#{expected} tidak valid."
+                    f"Urutan block tidak sesuai. "
+                    f"Diharapkan #{expected_number}, "
+                    f"ditemukan #{block_number}."
                 )
 
-            blocks[number] = p + read_exact(f, size - 3)
+            if block_size < 3:
+
+                raise ValueError(
+                    f"Panjang block #{block_number} tidak valid."
+                )
+
+            blocks[block_number] = (
+                prefix
+                + read_exact(
+                    file_obj,
+                    block_size - 3
+                )
+            )
+
+    # Memastikan block penting tersedia
+    for required in [1, 2, 3, 7]:
+
+        if required not in blocks:
+
+            raise ValueError(
+                f"HSD Block #{required} tidak ditemukan."
+            )
 
     b1 = blocks[1]
     b2 = blocks[2]
     b3 = blocks[3]
     b7 = blocks[7]
 
-    if len(b3) < 83 or len(b7) < 7:
-        raise ValueError(
-            "Block #3 atau #7 terlalu pendek."
-        )
+    if len(b1) < 230:
+        raise ValueError("Block #1 tidak lengkap.")
+
+    if len(b2) < 10:
+        raise ValueError("Block #2 tidak lengkap.")
+
+    if len(b3) < 83:
+        raise ValueError("Block #3 tidak lengkap.")
+
+    if len(b7) < 7:
+        raise ValueError("Block #7 tidak lengkap.")
 
     nav = {
 
-        "satellite":
-            b1[6:22].decode(
-                "ascii", "replace"
-            ).strip(" \x00"),
+        # Identitas satelit
+        "satellite": safe_text(b1[6:22]),
 
-        "processing_center":
-            b1[22:38].decode(
-                "ascii", "replace"
-            ).strip(" \x00"),
+        "processing_center": safe_text(b1[22:38]),
 
-        "area":
-            b1[38:42].decode(
-                "ascii", "replace"
-            ).strip(" \x00"),
+        "area": safe_text(b1[38:42]),
 
         "byte_order": endian_name,
+
         "endian": endian,
+
         "total_blocks": total_blocks,
 
+        # Header informasi gambar
         "total_header_length":
-            unpack(endian, "I", b1[226:230]),
+            unpack_value(
+                endian,
+                "I",
+                b1[226:230]
+            ),
 
         "bits_per_pixel":
-            unpack(endian, "H", b2[3:5]),
+            unpack_value(
+                endian,
+                "H",
+                b2[3:5]
+            ),
 
         "columns":
-            unpack(endian, "H", b2[5:7]),
+            unpack_value(
+                endian,
+                "H",
+                b2[5:7]
+            ),
 
         "lines":
-            unpack(endian, "H", b2[7:9]),
+            unpack_value(
+                endian,
+                "H",
+                b2[7:9]
+            ),
 
         "compression_flag": b2[9],
 
+        # Projection information block #3
         "projection_length":
-            unpack(endian, "H", b3[1:3]),
+            unpack_value(
+                endian,
+                "H",
+                b3[1:3]
+            ),
 
         "sub_lon":
-            unpack(endian, "d", b3[3:11]),
+            unpack_value(
+                endian,
+                "d",
+                b3[3:11]
+            ),
 
         "cfac":
-            unpack(endian, "i", b3[11:15]),
+            unpack_value(
+                endian,
+                "i",
+                b3[11:15]
+            ),
 
         "lfac":
-            unpack(endian, "i", b3[15:19]),
+            unpack_value(
+                endian,
+                "i",
+                b3[15:19]
+            ),
 
         "coff":
-            unpack(endian, "f", b3[19:23]),
+            unpack_value(
+                endian,
+                "f",
+                b3[19:23]
+            ),
 
         "loff":
-            unpack(endian, "f", b3[23:27]),
+            unpack_value(
+                endian,
+                "f",
+                b3[23:27]
+            ),
 
         "rs":
-            unpack(endian, "d", b3[27:35]),
+            unpack_value(
+                endian,
+                "d",
+                b3[27:35]
+            ),
 
         "req":
-            unpack(endian, "d", b3[35:43]),
+            unpack_value(
+                endian,
+                "d",
+                b3[35:43]
+            ),
 
         "rpol":
-            unpack(endian, "d", b3[43:51]),
+            unpack_value(
+                endian,
+                "d",
+                b3[43:51]
+            ),
 
         "eccentricity_squared":
-            unpack(endian, "d", b3[51:59]),
+            unpack_value(
+                endian,
+                "d",
+                b3[51:59]
+            ),
 
         "polar_ratio_squared":
-            unpack(endian, "d", b3[59:67]),
+            unpack_value(
+                endian,
+                "d",
+                b3[59:67]
+            ),
 
         "equatorial_ratio_squared":
-            unpack(endian, "d", b3[67:75]),
+            unpack_value(
+                endian,
+                "d",
+                b3[67:75]
+            ),
 
         "sd_coefficient":
-            unpack(endian, "d", b3[75:83]),
+            unpack_value(
+                endian,
+                "d",
+                b3[75:83]
+            ),
 
+        # Segment information block #7
         "segment_length":
-            unpack(endian, "H", b7[1:3]),
+            unpack_value(
+                endian,
+                "H",
+                b7[1:3]
+            ),
 
         "total_segments": b7[3],
 
         "segment_sequence": b7[4],
 
         "first_line_number":
-            unpack(endian, "H", b7[5:7]),
+            unpack_value(
+                endian,
+                "H",
+                b7[5:7]
+            ),
 
         "blocks": blocks
     }
 
-    if nav["columns"] <= 0 or nav["lines"] <= 0:
-        raise ValueError("Dimensi citra tidak valid.")
+    # Validasi dasar
+    if nav["columns"] <= 0:
+        raise ValueError("Jumlah kolom tidak valid.")
+
+    if nav["lines"] <= 0:
+        raise ValueError("Jumlah baris tidak valid.")
 
     if nav["cfac"] == 0 or nav["lfac"] == 0:
-        raise ValueError("CFAC/LFAC bernilai nol.")
+        raise ValueError("CFAC/LFAC tidak valid.")
 
     if not (
         nav["rs"] > nav["req"] > nav["rpol"] > 0
     ):
         raise ValueError(
-            "Parameter radius HSD tidak valid."
+            "Parameter radius satelit/Bumi tidak valid."
         )
 
     return nav
 
 
 # ============================================================
-# NOAA DATA ACCESS
+# NOAA DATA LISTING
 # ============================================================
 
-def get_noaa_segments(date_utc, time_utc):
+def get_noaa_segments(observation_time):
 
     prefix = (
-        f"AHI-L1b-FLDK/{date_utc.year:04d}/"
-        f"{date_utc.month:02d}/"
-        f"{date_utc.day:02d}/"
-        f"{time_utc.strftime('%H%M')}/"
+        f"AHI-L1b-FLDK/"
+        f"{observation_time.year:04d}/"
+        f"{observation_time.month:02d}/"
+        f"{observation_time.day:02d}/"
+        f"{observation_time.strftime('%H%M')}/"
     )
 
-    r = requests.get(
+    response = requests.get(
         NOAA_URL,
         params={
             "list-type": "2",
@@ -250,21 +405,26 @@ def get_noaa_segments(date_utc, time_utc):
         timeout=60
     )
 
-    r.raise_for_status()
+    response.raise_for_status()
 
-    root = ElementTree.fromstring(r.content)
+    root = ElementTree.fromstring(
+        response.content
+    )
 
-    ns = {
+    namespace = {
         "s3": "http://s3.amazonaws.com/doc/2006-03-01/"
     }
 
     keys = []
 
-    for item in root.findall(".//s3:Contents", ns):
+    for item in root.findall(
+        ".//s3:Contents",
+        namespace
+    ):
 
         key = item.findtext(
             "s3:Key",
-            namespaces=ns
+            namespaces=namespace
         )
 
         if (
@@ -272,48 +432,64 @@ def get_noaa_segments(date_utc, time_utc):
             and "_B13_FLDK_R20_S" in key
             and key.endswith(".DAT.bz2")
         ):
+
             keys.append(key)
 
     return sorted(keys)
 
 
+# ============================================================
+# NOAA DOWNLOAD
+# ============================================================
+
 def download_hsd(key):
 
-    r = requests.get(
+    response = requests.get(
         NOAA_URL + key,
         timeout=180
     )
 
-    r.raise_for_status()
+    response.raise_for_status()
 
-    raw = bz2.decompress(r.content)
+    raw_data = bz2.decompress(
+        response.content
+    )
 
-    f = tempfile.NamedTemporaryFile(
+    temporary = tempfile.NamedTemporaryFile(
         suffix=".DAT",
         delete=False
     )
 
     try:
-        f.write(raw)
-        f.flush()
+
+        temporary.write(raw_data)
+        temporary.flush()
+
+        return temporary.name
+
     finally:
-        f.close()
 
-    return f.name
+        temporary.close()
 
+
+# ============================================================
+# SEGMENT NUMBER FROM FILENAME
+# ============================================================
 
 def segment_sequence_from_key(key):
 
-    m = re.search(
+    match = re.search(
         r"_S(\d{2})(\d{2})\.DAT\.bz2$",
         key
     )
 
-    return int(m.group(1)) if m else None
+    if not match:
+        return None
 
+    return int(match.group(1))
 
 # ============================================================
-# GEOSTATIONARY NAVIGATION
+# GEOSTATIONARY NAVIGATION ENGINE
 # ============================================================
 
 def geodetic_to_scan(lat_deg, lon_deg, nav):
@@ -324,30 +500,31 @@ def geodetic_to_scan(lat_deg, lon_deg, nav):
 
     lat = math.radians(lat_deg)
     lon = math.radians(lon_deg)
-
     lon0 = math.radians(nav["sub_lon"])
 
     e2 = 1.0 - (b * b) / (a * a)
 
-    sl = math.sin(lat)
-    cl = math.cos(lat)
+    sin_lat = math.sin(lat)
+    cos_lat = math.cos(lat)
 
     n = a / math.sqrt(
-        1.0 - e2 * sl * sl
+        1.0 - e2 * sin_lat * sin_lat
     )
 
-    r = n * cl
+    radius_x = n * cos_lat
 
-    dlon = lon - lon0
+    delta_lon = lon - lon0
 
-    px = r * math.cos(dlon)
-    py = r * math.sin(dlon)
-    pz = n * (1.0 - e2) * sl
+    px = radius_x * math.cos(delta_lon)
+    py = radius_x * math.sin(delta_lon)
+
+    pz = n * (1.0 - e2) * sin_lat
 
     vx = rs - px
     vy = -py
     vz = -pz
 
+    # Uji apakah lokasi terlihat oleh satelit
     visibility = (
         vx * px / (a * a)
         + vy * py / (a * a)
@@ -355,20 +532,27 @@ def geodetic_to_scan(lat_deg, lon_deg, nav):
     )
 
     if visibility <= 0:
+
         raise ValueError(
-            "Koordinat berada di sisi Bumi "
-            "yang tidak terlihat satelit."
+            "Lokasi berada di luar cakupan pandang satelit."
         )
 
-    sx = math.atan2(-vy, vx)
+    scan_x = math.atan2(
+        -vy,
+        vx
+    )
 
-    sy = math.atan2(
+    scan_y = math.atan2(
         -vz,
         math.hypot(vx, vy)
     )
 
-    return sx, sy
+    return scan_x, scan_y
 
+
+# ============================================================
+# REVERSE GEOSTATIONARY NAVIGATION
+# ============================================================
 
 def scan_to_geodetic(scan_x, scan_y, nav):
 
@@ -376,37 +560,46 @@ def scan_to_geodetic(scan_x, scan_y, nav):
     b = nav["rpol"]
     rs = nav["rs"]
 
-    cx = math.cos(scan_x)
-    sx = math.sin(scan_x)
+    cos_x = math.cos(scan_x)
+    sin_x = math.sin(scan_x)
 
-    cy = math.cos(scan_y)
-    sy = math.sin(scan_y)
+    cos_y = math.cos(scan_y)
+    sin_y = math.sin(scan_y)
 
-    dx = -cx * cy
-    dy = sx * cy
-    dz = sy
+    # Vektor arah pandang satelit
+    dx = -cos_x * cos_y
+    dy = sin_x * cos_y
+    dz = sin_y
 
     aa = (
         (dx * dx + dy * dy) / (a * a)
-        + dz * dz / (b * b)
+        + (dz * dz) / (b * b)
     )
 
-    bb = 2.0 * rs * dx / (a * a)
+    bb = (
+        2.0 * rs * dx / (a * a)
+    )
 
-    cc = rs * rs / (a * a) - 1.0
+    cc = (
+        rs * rs / (a * a) - 1.0
+    )
 
-    disc = bb * bb - 4.0 * aa * cc
+    discriminant = (
+        bb * bb - 4.0 * aa * cc
+    )
 
-    if disc < 0:
+    if discriminant < 0:
+
         raise ValueError(
             "Scan ray tidak memotong ellipsoid Bumi."
         )
 
     t = (
-        -bb - math.sqrt(disc)
+        -bb - math.sqrt(discriminant)
     ) / (2.0 * aa)
 
     if t <= 0:
+
         raise ValueError(
             "Perpotongan ellipsoid tidak valid."
         )
@@ -415,62 +608,91 @@ def scan_to_geodetic(scan_x, scan_y, nav):
     y = t * dy
     z = t * dz
 
-    lon0 = math.radians(nav["sub_lon"])
+    lon0 = math.radians(
+        nav["sub_lon"]
+    )
 
-    ex = (
+    # Rotasi ke koordinat Bumi
+    earth_x = (
         x * math.cos(lon0)
         - y * math.sin(lon0)
     )
 
-    ey = (
+    earth_y = (
         x * math.sin(lon0)
         + y * math.cos(lon0)
     )
 
     e2 = 1.0 - (b * b) / (a * a)
 
-    p = math.hypot(ex, ey)
+    p = math.hypot(
+        earth_x,
+        earth_y
+    )
 
-    lon = math.atan2(ey, ex)
+    longitude = math.atan2(
+        earth_y,
+        earth_x
+    )
 
-    lat = math.atan2(
+    latitude = math.atan2(
         z,
         p * (1.0 - e2)
     )
 
+    # Iterasi konversi geosentrik ke geodetik
     for _ in range(30):
 
-        sl = math.sin(lat)
+        sin_lat = math.sin(latitude)
 
         n = a / math.sqrt(
-            1.0 - e2 * sl * sl
+            1.0 - e2 * sin_lat * sin_lat
         )
 
-        h = (
-            p / max(math.cos(lat), 1e-15)
-            - n
+        cos_lat = math.cos(latitude)
+
+        if abs(cos_lat) < 1e-14:
+            break
+
+        height = (
+            p / cos_lat - n
         )
 
-        new_lat = math.atan2(
+        denominator = n + height
+
+        if abs(denominator) < 1e-12:
+            break
+
+        new_latitude = math.atan2(
             z,
             p * (
-                1.0 - e2 * n / (n + h)
+                1.0
+                - e2 * n / denominator
             )
         )
 
-        if abs(new_lat - lat) < 1e-13:
-            lat = new_lat
+        if abs(new_latitude - latitude) < 1e-13:
+
+            latitude = new_latitude
             break
 
-        lat = new_lat
+        latitude = new_latitude
 
     return (
-        math.degrees(lat),
-        math.degrees(lon)
+        math.degrees(latitude),
+        math.degrees(longitude)
     )
 
 
-def latlon_to_hsd_pixel(latitude, longitude, nav):
+# ============================================================
+# LATITUDE/LONGITUDE TO HSD PIXEL
+# ============================================================
+
+def latlon_to_hsd_pixel(
+    latitude,
+    longitude,
+    nav
+):
 
     scan_x, scan_y = geodetic_to_scan(
         latitude,
@@ -478,39 +700,48 @@ def latlon_to_hsd_pixel(latitude, longitude, nav):
         nav
     )
 
-    col = (
+    column_coordinate = (
         nav["coff"]
         + scan_x * nav["cfac"] / SCALE
     )
 
-    line = (
+    line_coordinate = (
         nav["loff"]
         - scan_y * nav["lfac"] / SCALE
     )
 
-    col_idx = int(round(col - 1.0))
-    line_idx = int(round(line - 1.0))
+    column_index = int(
+        round(column_coordinate - 1.0)
+    )
+
+    line_index = int(
+        round(line_coordinate - 1.0)
+    )
 
     return {
 
         "scan_x_rad": scan_x,
+
         "scan_y_rad": scan_y,
 
-        "column_coordinate": col,
-        "line_coordinate": line,
+        "column_coordinate": column_coordinate,
 
-        "column_index": col_idx,
-        "line_index": line_idx,
+        "line_coordinate": line_coordinate,
+
+        "column_index": column_index,
+
+        "line_index": line_index,
 
         "visible": (
-            0 <= col_idx < nav["columns"]
-            and 0 <= line_idx < nav["lines"]
-        ),
-
-        "x_m": scan_x * (nav["rs"] - nav["req"]),
-        "y_m": scan_y * (nav["rs"] - nav["req"])
+            0 <= column_index < nav["columns"]
+            and 0 <= line_index < nav["lines"]
+        )
     }
 
+
+# ============================================================
+# HSD PIXEL TO LATITUDE/LONGITUDE
+# ============================================================
 
 def hsd_pixel_to_latlon(
     column_coordinate,
@@ -518,32 +749,42 @@ def hsd_pixel_to_latlon(
     nav
 ):
 
-    sx = (
+    scan_x = (
         (column_coordinate - nav["coff"])
         * SCALE / nav["cfac"]
     )
 
-    sy = (
+    scan_y = (
         (nav["loff"] - line_coordinate)
         * SCALE / nav["lfac"]
     )
 
     return scan_to_geodetic(
-        sx,
-        sy,
+        scan_x,
+        scan_y,
         nav
     )
-    # ============================================================
-# ROUND-TRIP VALIDATION
+
+
+# ============================================================
+# ROUND-TRIP TEST
 # ============================================================
 
-def calculate_roundtrip_error(lat, lon, nav):
+def calculate_roundtrip_error(
+    latitude,
+    longitude,
+    nav
+):
 
-    p = latlon_to_hsd_pixel(lat, lon, nav)
+    pixel = latlon_to_hsd_pixel(
+        latitude,
+        longitude,
+        nav
+    )
 
-    lat2, lon2 = hsd_pixel_to_latlon(
-        p["column_coordinate"],
-        p["line_coordinate"],
+    reverse_lat, reverse_lon = hsd_pixel_to_latlon(
+        pixel["column_coordinate"],
+        pixel["line_coordinate"],
         nav
     )
 
@@ -552,19 +793,28 @@ def calculate_roundtrip_error(lat, lon, nav):
         b=nav["rpol"]
     )
 
-    _, _, dist = geod.inv(
-        lon,
-        lat,
-        lon2,
-        lat2
+    _, _, distance = geod.inv(
+        longitude,
+        latitude,
+        reverse_lon,
+        reverse_lat
     )
 
     return {
-        "latitude": lat2,
-        "longitude": lon2,
-        "latitude_error": lat2 - lat,
-        "longitude_error": lon2 - lon,
-        "distance_error_m": abs(dist)
+
+        "latitude": reverse_lat,
+
+        "longitude": reverse_lon,
+
+        "latitude_error": (
+            reverse_lat - latitude
+        ),
+
+        "longitude_error": (
+            reverse_lon - longitude
+        ),
+
+        "distance_error_m": abs(distance)
     }
 
 
@@ -572,18 +822,38 @@ def calculate_roundtrip_error(lat, lon, nav):
 # LOCAL SPATIAL RESOLUTION
 # ============================================================
 
-def calculate_local_resolution(lat, lon, nav):
+def calculate_local_resolution(
+    latitude,
+    longitude,
+    nav
+):
 
-    p = latlon_to_hsd_pixel(lat, lon, nav)
+    pixel = latlon_to_hsd_pixel(
+        latitude,
+        longitude,
+        nav
+    )
 
-    c = p["column_coordinate"]
-    r = p["line_coordinate"]
+    col = pixel["column_coordinate"]
+    row = pixel["line_coordinate"]
 
-    lat0, lon0 = hsd_pixel_to_latlon(c, r, nav)
+    lat0, lon0 = hsd_pixel_to_latlon(
+        col,
+        row,
+        nav
+    )
 
-    latx, lonx = hsd_pixel_to_latlon(c + 1.0, r, nav)
+    lat_x, lon_x = hsd_pixel_to_latlon(
+        col + 1.0,
+        row,
+        nav
+    )
 
-    laty, lony = hsd_pixel_to_latlon(c, r + 1.0, nav)
+    lat_y, lon_y = hsd_pixel_to_latlon(
+        col,
+        row + 1.0,
+        nav
+    )
 
     geod = Geod(
         a=nav["req"],
@@ -593,19 +863,21 @@ def calculate_local_resolution(lat, lon, nav):
     _, _, dx = geod.inv(
         lon0,
         lat0,
-        lonx,
-        latx
+        lon_x,
+        lat_x
     )
 
     _, _, dy = geod.inv(
         lon0,
         lat0,
-        lony,
-        laty
+        lon_y,
+        lat_y
     )
 
     return {
+
         "east_west_m": abs(dx),
+
         "north_south_m": abs(dy)
     }
 
@@ -621,60 +893,149 @@ def find_segment_for_global_line(
     total_segments
 ):
 
-    seq = int(
+    sequence = int(
         math.floor(
-            (global_line - 1.0) / lines_per_segment
+            (global_line - 1.0)
+            / lines_per_segment
         )
     ) + 1
 
-    seq = max(
+    sequence = max(
         1,
-        min(seq, total_segments)
+        min(sequence, total_segments)
     )
 
     for key in keys:
 
-        if segment_sequence_from_key(key) == seq:
-            return key, seq
+        if segment_sequence_from_key(key) == sequence:
+
+            return key, sequence
 
     raise ValueError(
-        f"Segmen #{seq} tidak ditemukan pada daftar NOAA."
+        f"Segmen nomor {sequence} "
+        "tidak ditemukan pada daftar NOAA."
     )
 
 
 # ============================================================
-# USER INPUT
+# VALIDATE SEGMENT METADATA
 # ============================================================
 
-st.header("1. Waktu Pengamatan")
+def validate_segment_metadata(
+    target_nav,
+    global_line,
+    global_column,
+    reference_nav
+):
 
-c1, c2 = st.columns(2)
+    first_line = target_nav["first_line_number"]
 
-with c1:
+    local_line = (
+        global_line - first_line + 1.0
+    )
 
-    obs_date = st.date_input(
+    local_row = int(
+        round(local_line - 1.0)
+    )
+
+    local_column = int(
+        round(global_column - 1.0)
+    )
+
+    line_valid = (
+        first_line <= global_line
+        < first_line + target_nav["lines"]
+    )
+
+    column_valid = (
+        0 <= local_column
+        < target_nav["columns"]
+    )
+
+    navigation_consistent = (
+        target_nav["columns"]
+        == reference_nav["columns"]
+
+        and target_nav["cfac"]
+        == reference_nav["cfac"]
+
+        and target_nav["lfac"]
+        == reference_nav["lfac"]
+
+        and abs(
+            target_nav["coff"]
+            - reference_nav["coff"]
+        ) < 1e-5
+
+        and abs(
+            target_nav["loff"]
+            - reference_nav["loff"]
+        ) < 1e-5
+
+        and abs(
+            target_nav["sub_lon"]
+            - reference_nav["sub_lon"]
+        ) < 1e-8
+    )
+
+    return {
+
+        "first_line": first_line,
+
+        "local_line": local_line,
+
+        "local_row": local_row,
+
+        "local_column": local_column,
+
+        "line_valid": line_valid,
+
+        "column_valid": column_valid,
+
+        "navigation_consistent": navigation_consistent,
+
+        "local_valid": (
+            line_valid
+            and column_valid
+            and navigation_consistent
+        )
+    }
+
+# ============================================================
+# STREAMLIT USER INTERFACE
+# ============================================================
+
+st.divider()
+
+st.header("1. Waktu Pengamatan Himawari-9")
+
+col1, col2 = st.columns(2)
+
+with col1:
+
+    observation_date = st.date_input(
         "Tanggal UTC",
         value=datetime(2026, 12, 27).date()
     )
 
-with c2:
+with col2:
 
-    obs_time = st.time_input(
-        "Waktu UTC",
+    observation_time = st.time_input(
+        "Jam UTC",
         value=datetime.strptime(
             "16:30",
             "%H:%M"
         ).time()
     )
 
-obs_dt = datetime.combine(
-    obs_date,
-    obs_time
+observation_datetime = datetime.combine(
+    observation_date,
+    observation_time
 ).replace(tzinfo=timezone.utc)
 
-st.write(
-    "Waktu pengamatan:",
-    obs_dt.strftime("%Y-%m-%d %H:%M UTC")
+st.caption(
+    "Waktu pengamatan: "
+    + observation_datetime.strftime("%Y-%m-%d %H:%M UTC")
 )
 
 
@@ -683,34 +1044,37 @@ st.write(
 # ============================================================
 
 if st.button(
-    "JALANKAN GEOLOCATION ENGINE",
+    "🚀 JALANKAN GEOLOCATION ENGINE",
     type="primary",
     use_container_width=True
 ):
 
-    temp_paths = []
+    temporary_files = []
 
     try:
 
-        st.header("2. Koneksi NOAA")
+        # ----------------------------------------------------
+        # NOAA DATA SEARCH
+        # ----------------------------------------------------
+
+        st.header("2. Pencarian Data NOAA")
 
         with st.spinner(
-            "Mencari data Himawari-9 B13..."
+            "Menghubungkan ke NOAA Himawari-9..."
         ):
 
             keys = get_noaa_segments(
-                obs_date,
-                obs_time
+                observation_datetime
             )
 
         st.write(
-            f"Segmen ditemukan: {len(keys)}/10"
+            f"Segmen B13 ditemukan: {len(keys)}/10"
         )
 
         if not keys:
 
             st.error(
-                "Data NOAA tidak ditemukan."
+                "Data Himawari-9 B13 tidak ditemukan."
             )
 
             st.stop()
@@ -718,108 +1082,143 @@ if st.button(
         if len(keys) != 10:
 
             st.warning(
-                "Jumlah segmen tidak lengkap; "
-                "hasil perlu dianggap sementara."
+                "Jumlah segmen tidak lengkap. "
+                "Hasil pemeriksaan dapat terbatas."
             )
 
-        st.header("3. Download HSD")
+        # ----------------------------------------------------
+        # DOWNLOAD FIRST SEGMENT HEADER
+        # ----------------------------------------------------
+
+        st.header("3. Download dan Dekompresi HSD")
 
         first_key = keys[0]
 
         st.write(
-            "File header navigasi:",
+            "File:",
             first_key.split("/")[-1]
         )
 
         with st.spinner(
-            "Download dan dekompresi..."
+            "Mengunduh data dan membaca header..."
         ):
 
             first_path = download_hsd(
                 first_key
             )
 
-            temp_paths.append(first_path)
+            temporary_files.append(
+                first_path
+            )
+
+            nav = read_hsd_header(
+                first_path
+            )
 
         st.success(
-            "Download dan dekompresi berhasil."
+            "Download dan pembacaan header berhasil."
         )
 
-        st.header("4. Pembacaan HSD")
+        # ----------------------------------------------------
+        # SATELLITE INFORMATION
+        # ----------------------------------------------------
 
-        nav = read_hsd_header(
-            first_path
+        st.header("4. Identitas Satelit")
+
+        satellite_df = pd.DataFrame(
+            [
+                ["Satelit", nav["satellite"]],
+                ["Processing Center", nav["processing_center"]],
+                ["Area", nav["area"]],
+                ["Byte Order", nav["byte_order"]],
+                ["Jumlah Header Block", nav["total_blocks"]],
+                ["Panjang Header", nav["total_header_length"]],
+                ["Jumlah Kolom", nav["columns"]],
+                ["Jumlah Baris", nav["lines"]],
+                ["Bits per Pixel", nav["bits_per_pixel"]]
+            ],
+            columns=[
+                "Parameter",
+                "Nilai"
+            ]
         )
-
-        st.success(
-            f"Block #1 sampai #{nav['total_blocks']} "
-            "berhasil dibaca."
-        )
-
-        st.header("5. Identitas Satelit")
 
         st.dataframe(
-            pd.DataFrame(
-                [
-                    ["Satelit", nav["satellite"]],
-                    ["Processing Center", nav["processing_center"]],
-                    ["Area", nav["area"]],
-                    ["Byte Order", nav["byte_order"]],
-                    ["Jumlah Header Block", nav["total_blocks"]],
-                    ["Total Header Length", nav["total_header_length"]]
-                ],
-                columns=["Parameter", "Nilai"]
-            ),
+            satellite_df,
             use_container_width=True,
             hide_index=True
         )
 
-        st.header("6. Geometri Proyeksi")
+        # ----------------------------------------------------
+        # PROJECTION INFORMATION
+        # ----------------------------------------------------
+
+        st.header("5. Parameter Proyeksi HSD")
+
+        projection_df = pd.DataFrame(
+            [
+                ["Sub Longitude", nav["sub_lon"], "degree"],
+                ["CFAC", nav["cfac"], "integer"],
+                ["LFAC", nav["lfac"], "integer"],
+                ["COFF", nav["coff"], "pixel"],
+                ["LOFF", nav["loff"], "pixel"],
+                ["Rs", nav["rs"], "meter"],
+                ["Req", nav["req"], "meter"],
+                ["Rpol", nav["rpol"], "meter"],
+                ["Eccentricity Squared", nav["eccentricity_squared"], "ratio"],
+                ["Polar Ratio Squared", nav["polar_ratio_squared"], "ratio"],
+                ["Equatorial Ratio Squared", nav["equatorial_ratio_squared"], "ratio"],
+                ["SD Coefficient", nav["sd_coefficient"], "meter squared"]
+            ],
+            columns=[
+                "Parameter",
+                "Nilai",
+                "Satuan"
+            ]
+        )
 
         st.dataframe(
-            pd.DataFrame(
-                [
-                    ["Sub Satellite Longitude", nav["sub_lon"], "degree"],
-                    ["CFAC", nav["cfac"], "integer"],
-                    ["LFAC", nav["lfac"], "integer"],
-                    ["COFF", nav["coff"], "pixel"],
-                    ["LOFF", nav["loff"], "pixel"],
-                    ["Rs", nav["rs"], "meter"],
-                    ["Req", nav["req"], "meter"],
-                    ["Rpol", nav["rpol"], "meter"],
-                    ["Eccentricity Squared", nav["eccentricity_squared"], "ratio"],
-                    ["Polar Ratio Squared", nav["polar_ratio_squared"], "ratio"],
-                    ["Equatorial Ratio Squared", nav["equatorial_ratio_squared"], "ratio"],
-                    ["Sd Coefficient", nav["sd_coefficient"], "meter squared"]
-                ],
-                columns=["Parameter", "Nilai", "Satuan"]
-            ),
+            projection_df,
             use_container_width=True,
             hide_index=True
         )
 
-        st.header("7. Segment Information Block #7")
+        # ----------------------------------------------------
+        # SEGMENT HEADER
+        # ----------------------------------------------------
+
+        st.header("6. Segment Information Block #7")
+
+        segment_df = pd.DataFrame(
+            [
+                ["Total Segmen", nav["total_segments"]],
+                ["Nomor Segmen Header", nav["segment_sequence"]],
+                ["First Line Number", nav["first_line_number"]],
+                ["Jumlah Baris File", nav["lines"]],
+                ["Jumlah Kolom", nav["columns"]],
+                ["Panjang Block #7", nav["segment_length"]]
+            ],
+            columns=[
+                "Parameter",
+                "Nilai"
+            ]
+        )
 
         st.dataframe(
-            pd.DataFrame(
-                [
-                    ["Total Segmen", nav["total_segments"]],
-                    ["Nomor Segmen header", nav["segment_sequence"]],
-                    ["Baris pertama segmen", nav["first_line_number"]],
-                    ["Jumlah baris file", nav["lines"]],
-                    ["Jumlah kolom file", nav["columns"]],
-                    ["Panjang Block #7", nav["segment_length"]]
-                ],
-                columns=["Parameter", "Nilai"]
-            ),
+            segment_df,
             use_container_width=True,
             hide_index=True
         )
+
+        # ----------------------------------------------------
+        # BASIC VALIDATION
+        # ----------------------------------------------------
 
         if nav["area"].strip() != "FLDK":
 
             raise ValueError(
-                f"Area HSD bukan FLDK: {nav['area']}"
+                "Area bukan FLDK: "
+                + nav["area"]
             )
 
         if nav["total_segments"] <= 0:
@@ -828,20 +1227,22 @@ if st.button(
                 "Metadata total segmen tidak valid."
             )
 
-        st.header("8. Geolocation Gunung Muria")
+        # ----------------------------------------------------
+        # MURIA GEOLOCATION
+        # ----------------------------------------------------
+
+        st.header("7. Geolocation Gunung Muria")
 
         st.write(
-            "Latitude referensi:",
-            MURIA_LAT
+            f"Latitude: {MURIA_LAT}"
         )
 
         st.write(
-            "Longitude referensi:",
-            MURIA_LON
+            f"Longitude: {MURIA_LON}"
         )
 
         with st.spinner(
-            "Menghitung koordinat dari geometri HSD..."
+            "Menghitung posisi piksel Muria..."
         ):
 
             pixel = latlon_to_hsd_pixel(
@@ -850,466 +1251,496 @@ if st.button(
                 nav
             )
 
-        st.success(
-            "Perhitungan geostasioner selesai; "
-            "Transformer CRS tidak digunakan."
+        pixel_df = pd.DataFrame(
+            [
+                ["Scan X", pixel["scan_x_rad"], "radian"],
+                ["Scan Y", pixel["scan_y_rad"], "radian"],
+                ["Kolom HSD", pixel["column_coordinate"], "pixel"],
+                ["Baris HSD", pixel["line_coordinate"], "line"],
+                ["Indeks Kolom", pixel["column_index"], "0-based"],
+                ["Indeks Baris", pixel["line_index"], "0-based"],
+                ["Masuk Grid File", pixel["visible"], ""]
+            ],
+            columns=[
+                "Parameter",
+                "Nilai",
+                "Satuan"
+            ]
         )
 
         st.dataframe(
-            pd.DataFrame(
-                [
-                    ["Koordinat kolom HSD", pixel["column_coordinate"]],
-                    ["Koordinat baris global HSD", pixel["line_coordinate"]],
-                    ["Indeks kolom 0-based", pixel["column_index"]],
-                    ["Indeks baris 0-based dalam grid segmen", pixel["line_index"]],
-                    ["Sudut scan X (rad)", pixel["scan_x_rad"]],
-                    ["Sudut scan Y (rad)", pixel["scan_y_rad"]],
-                    ["Koordinat X pendekatan (meter)", pixel["x_m"]],
-                    ["Koordinat Y pendekatan (meter)", pixel["y_m"]],
-                    ["Dalam batas grid segmen yang dibaca", pixel["visible"]]
-                ],
-                columns=["Parameter", "Nilai"]
-            ),
+            pixel_df,
             use_container_width=True,
             hide_index=True
         )
-        # ============================================================
-# 9. PEMERIKSAAN SEGMEN LOKASI MURIA
-# ============================================================
 
-st.header("9. Pemeriksaan Segmen Lokasi Muria")
+        # ----------------------------------------------------
+        # FIND TARGET SEGMENT
+        # ----------------------------------------------------
 
-target_key, target_seq = find_segment_for_global_line(
-    keys,
-    pixel["line_coordinate"],
-    nav["lines"],
-    nav["total_segments"]
-)
+        st.header("8. Pemeriksaan Segmen Muria")
 
-st.write(
-    "File segmen target:",
-    target_key.split("/")[-1]
-)
+        target_key, target_sequence = (
+            find_segment_for_global_line(
+                keys,
+                pixel["line_coordinate"],
+                nav["lines"],
+                nav["total_segments"]
+            )
+        )
 
-with st.spinner(
-    "Mengunduh dan memeriksa header segmen target..."
-):
+        st.write(
+            "File segmen target:",
+            target_key.split("/")[-1]
+        )
 
-    if target_key == first_key:
-        target_nav = nav
+        if target_key == first_key:
 
-    else:
-        target_path = download_hsd(target_key)
-        temp_paths.append(target_path)
+            target_nav = nav
 
-        target_nav = read_hsd_header(target_path)
+        else:
 
+            with st.spinner(
+                "Mengunduh header segmen target..."
+            ):
 
-local_line = (
-    pixel["line_coordinate"]
-    - target_nav["first_line_number"]
-    + 1.0
-)
-
-in_target = (
-    target_nav["first_line_number"]
-    <= pixel["line_coordinate"]
-    <
-    target_nav["first_line_number"]
-    + target_nav["lines"]
-)
-
-same_nav = (
-    target_nav["columns"] == nav["columns"]
-    and target_nav["cfac"] == nav["cfac"]
-    and target_nav["lfac"] == nav["lfac"]
-    and abs(target_nav["coff"] - nav["coff"]) < 1e-5
-    and abs(target_nav["loff"] - nav["loff"]) < 1e-5
-    and abs(target_nav["sub_lon"] - nav["sub_lon"]) < 1e-8
-)
-
-local_row = int(round(local_line - 1.0))
-local_col = pixel["column_index"]
-
-local_valid = (
-    in_target
-    and same_nav
-    and 0 <= local_row < target_nav["lines"]
-    and 0 <= local_col < target_nav["columns"]
-)
-
-st.dataframe(
-    pd.DataFrame(
-        [
-            ["Nomor segmen target", target_seq],
-            ["First line segmen target", target_nav["first_line_number"]],
-            ["Baris global Muria", pixel["line_coordinate"]],
-            ["Baris lokal Muria", local_line],
-            ["Indeks baris lokal 0-based", local_row],
-            ["Indeks kolom lokal 0-based", local_col],
-            ["Muria masuk rentang segmen", in_target],
-            ["Parameter navigasi konsisten", same_nav],
-            ["Indeks lokal dalam dimensi file", local_valid]
-        ],
-        columns=["Parameter", "Nilai"]
-    ),
-    use_container_width=True,
-    hide_index=True
-)
-
-
-# ============================================================
-# 10. REVERSE PROJECTION / ROUND-TRIP
-# ============================================================
-
-st.header("10. Reverse Projection / Round-trip")
-
-rt = calculate_roundtrip_error(
-    MURIA_LAT,
-    MURIA_LON,
-    nav
-)
-
-st.dataframe(
-    pd.DataFrame(
-        [
-            ["Latitude hasil balik", rt["latitude"]],
-            ["Longitude hasil balik", rt["longitude"]],
-            ["Selisih latitude", rt["latitude_error"]],
-            ["Selisih longitude", rt["longitude_error"]],
-            ["Kesalahan round-trip (meter)", rt["distance_error_m"]]
-        ],
-        columns=["Parameter", "Nilai"]
-    ),
-    use_container_width=True,
-    hide_index=True
-)
-
-st.info(
-    "Round-trip hanya menguji konsistensi matematis, "
-    "bukan akurasi absolut."
-)
-
-
-# ============================================================
-# 11. RESOLUSI SPASIAL LOKAL
-# ============================================================
-
-st.header("11. Resolusi Spasial Lokal")
-
-res = calculate_local_resolution(
-    MURIA_LAT,
-    MURIA_LON,
-    nav
-)
-
-st.dataframe(
-    pd.DataFrame(
-        [
-            ["Timur-Barat", res["east_west_m"]],
-            ["Utara-Selatan", res["north_south_m"]]
-        ],
-        columns=["Arah", "Resolusi Meter per Piksel"]
-    ),
-    use_container_width=True,
-    hide_index=True
-)
-
-
-# ============================================================
-# 12. PEMERIKSAAN PARAMETER
-# ============================================================
-
-filename_seq_matches = (
-    segment_sequence_from_key(target_key)
-    == target_nav["segment_sequence"]
-    == target_seq
-)
-
-first_line_positive = (
-    target_nav["first_line_number"] > 0
-)
-
-st.header("12. Pemeriksaan Parameter")
-
-checks = {
-
-    "Identitas Himawari-9":
-        nav["satellite"].strip().lower() == "himawari-9",
-
-    "Area Full Disk":
-        nav["area"].strip() == "FLDK",
-
-    "Header memuat Block #7":
-        7 in nav["blocks"],
-
-    "Projection block 127 byte":
-        nav["projection_length"] == 127,
-
-    "Segment block 47 byte":
-        nav["segment_length"] == 47,
-
-    "Longitude satelit sekitar 140.7":
-        abs(nav["sub_lon"] - 140.7) < 0.01,
-
-    "CFAC valid":
-        nav["cfac"] != 0,
-
-    "LFAC valid":
-        nav["lfac"] != 0,
-
-    "Rs > Req > Rpol":
-        nav["rs"] > nav["req"] > nav["rpol"],
-
-    "Nomor segmen sesuai nama file":
-        filename_seq_matches,
-
-    "First line segmen valid":
-        first_line_positive,
-
-    "Koordinat Muria masuk grid file segmen target":
-        local_valid
-}
-
-st.dataframe(
-    pd.DataFrame(
-        [
-            {
-                "Pemeriksaan": name,
-                "Status": (
-                    "OK" if value
-                    else "PERLU PEMERIKSAAN"
+                target_path = download_hsd(
+                    target_key
                 )
-            }
-            for name, value in checks.items()
+
+                temporary_files.append(
+                    target_path
+                )
+
+                target_nav = read_hsd_header(
+                    target_path
+                )
+
+        segment_check = validate_segment_metadata(
+            target_nav,
+            pixel["line_coordinate"],
+            pixel["column_coordinate"],
+            nav
+        )
+
+        segment_df = pd.DataFrame(
+            [
+                ["Nomor Segmen Target", target_sequence],
+                ["Nomor Segmen Block #7", target_nav["segment_sequence"]],
+                ["First Line Segmen", segment_check["first_line"]],
+                ["Baris Global Muria", pixel["line_coordinate"]],
+                ["Baris Lokal Muria", segment_check["local_line"]],
+                ["Indeks Baris Lokal", segment_check["local_row"]],
+                ["Indeks Kolom Lokal", segment_check["local_column"]],
+                ["Baris Masuk Rentang", segment_check["line_valid"]],
+                ["Kolom Masuk Rentang", segment_check["column_valid"]],
+                ["Navigasi Konsisten", segment_check["navigation_consistent"]],
+                ["Indeks Lokal Valid", segment_check["local_valid"]]
+            ],
+            columns=[
+                "Parameter",
+                "Nilai"
+            ]
+        )
+
+        st.dataframe(
+            segment_df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        # ----------------------------------------------------
+        # ROUND TRIP
+        # ----------------------------------------------------
+
+        st.header("9. Reverse Projection / Round-trip")
+
+        roundtrip = calculate_roundtrip_error(
+            MURIA_LAT,
+            MURIA_LON,
+            nav
+        )
+
+        roundtrip_df = pd.DataFrame(
+            [
+                ["Latitude Hasil Balik", roundtrip["latitude"]],
+                ["Longitude Hasil Balik", roundtrip["longitude"]],
+                ["Selisih Latitude", roundtrip["latitude_error"]],
+                ["Selisih Longitude", roundtrip["longitude_error"]],
+                ["Round-trip Error", roundtrip["distance_error_m"]]
+            ],
+            columns=[
+                "Parameter",
+                "Nilai"
+            ]
+        )
+
+        st.dataframe(
+            roundtrip_df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        st.info(
+            "Round-trip hanya menguji konsistensi matematis. "
+            "Nilai kecil bukan bukti akurasi geografis absolut."
+        )
+
+        # ----------------------------------------------------
+        # SPATIAL RESOLUTION
+        # ----------------------------------------------------
+
+        st.header("10. Resolusi Spasial Lokal")
+
+        resolution = calculate_local_resolution(
+            MURIA_LAT,
+            MURIA_LON,
+            nav
+        )
+
+        resolution_df = pd.DataFrame(
+            [
+                ["Timur-Barat", resolution["east_west_m"]],
+                ["Utara-Selatan", resolution["north_south_m"]]
+            ],
+            columns=[
+                "Arah",
+                "Meter per Piksel"
+            ]
+        )
+
+        st.dataframe(
+            resolution_df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        # ----------------------------------------------------
+        # CHECKLIST
+        # ----------------------------------------------------
+
+        st.header("11. Pemeriksaan Parameter")
+
+        checks = {
+
+            "Satelit Himawari-9":
+                nav["satellite"].strip().lower() == "himawari-9",
+
+            "Area FLDK":
+                nav["area"].strip() == "FLDK",
+
+            "Block #7 tersedia":
+                7 in nav["blocks"],
+
+            "Projection block 127 byte":
+                nav["projection_length"] == 127,
+
+            "Segment block 47 byte":
+                nav["segment_length"] == 47,
+
+            "Longitude sekitar 140.7":
+                abs(nav["sub_lon"] - 140.7) < 0.01,
+
+            "CFAC valid":
+                nav["cfac"] != 0,
+
+            "LFAC valid":
+                nav["lfac"] != 0,
+
+            "Radius satelit valid":
+                nav["rs"] > nav["req"] > nav["rpol"],
+
+            "Segmen sesuai metadata":
+                target_nav["segment_sequence"] == target_sequence,
+
+            "Koordinat lokal valid":
+                segment_check["local_valid"],
+
+            "Round-trip dapat dihitung":
+                math.isfinite(roundtrip["distance_error_m"])
+        }
+
+        passed = sum(
+            bool(value)
+            for value in checks.values()
+        )
+
+        checks_df = pd.DataFrame(
+            [
+                {
+                    "Pemeriksaan": name,
+                    "Status": (
+                        "OK"
+                        if value
+                        else "PERLU PEMERIKSAAN"
+                    )
+                }
+                for name, value in checks.items()
+            ]
+        )
+
+        st.dataframe(
+            checks_df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        st.metric(
+            "Pemeriksaan Berhasil",
+            f"{passed}/{len(checks)}"
+        )
+
+        # ----------------------------------------------------
+        # DIAGNOSTIC EXPORT
+        # ----------------------------------------------------
+
+        st.header("12. Ekspor Laporan Diagnostik")
+
+        diagnostic_rows = [
+
+            ("Versi Aplikasi", "V4.6.3", ""),
+
+            (
+                "Waktu Pengamatan UTC",
+                observation_datetime.strftime(
+                    "%Y-%m-%d %H:%M UTC"
+                ),
+                ""
+            ),
+
+            ("Latitude Muria", MURIA_LAT, "degree"),
+            ("Longitude Muria", MURIA_LON, "degree"),
+
+            ("Satelit", nav["satellite"], ""),
+            ("Processing Center", nav["processing_center"], ""),
+            ("Area", nav["area"], ""),
+            ("Byte Order", nav["byte_order"], ""),
+
+            ("Total Header Block", nav["total_blocks"], ""),
+            ("Total Header Length", nav["total_header_length"], "byte"),
+
+            ("Sub Longitude", nav["sub_lon"], "degree"),
+
+            ("CFAC", nav["cfac"], ""),
+            ("LFAC", nav["lfac"], ""),
+
+            ("COFF", nav["coff"], "pixel"),
+            ("LOFF", nav["loff"], "pixel"),
+
+            ("Rs", nav["rs"], "meter"),
+            ("Req", nav["req"], "meter"),
+            ("Rpol", nav["rpol"], "meter"),
+
+            ("Eccentricity Squared", nav["eccentricity_squared"], ""),
+            ("Polar Ratio Squared", nav["polar_ratio_squared"], ""),
+            ("Equatorial Ratio Squared", nav["equatorial_ratio_squared"], ""),
+
+            ("Total Segmen", nav["total_segments"], ""),
+            ("Nomor Segmen Header", nav["segment_sequence"], ""),
+            ("First Line Header", nav["first_line_number"], "line"),
+
+            ("Jumlah Baris File", nav["lines"], "line"),
+            ("Jumlah Kolom", nav["columns"], "pixel"),
+
+            ("Nomor Segmen Target", target_sequence, ""),
+            ("Nama File Segmen Target", target_key.split("/")[-1], ""),
+
+            ("First Line Segmen Target", segment_check["first_line"], "line"),
+
+            ("Baris Global Muria", pixel["line_coordinate"], "line"),
+            ("Kolom Global Muria", pixel["column_coordinate"], "pixel"),
+
+            ("Baris Lokal Muria", segment_check["local_line"], "line"),
+            ("Indeks Baris Lokal", segment_check["local_row"], "pixel"),
+            ("Indeks Kolom Lokal", segment_check["local_column"], "pixel"),
+
+            ("Scan X", pixel["scan_x_rad"], "radian"),
+            ("Scan Y", pixel["scan_y_rad"], "radian"),
+
+            ("Reverse Latitude", roundtrip["latitude"], "degree"),
+            ("Reverse Longitude", roundtrip["longitude"], "degree"),
+
+            ("Round-trip Error", roundtrip["distance_error_m"], "meter"),
+
+            ("Resolusi Timur-Barat", resolution["east_west_m"], "meter/pixel"),
+            ("Resolusi Utara-Selatan", resolution["north_south_m"], "meter/pixel"),
+
+            ("Jumlah Pemeriksaan Lolos", f"{passed}/{len(checks)}", "")
         ]
-    ),
-    use_container_width=True,
-    hide_index=True
-)
 
-passed = sum(bool(value) for value in checks.values())
+        diagnostic_df = pd.DataFrame(
+            diagnostic_rows,
+            columns=[
+                "Parameter",
+                "Nilai",
+                "Satuan"
+            ]
+        )
 
-st.metric(
-    "Pemeriksaan berhasil",
-    f"{passed}/{len(checks)}"
-)
+        # ----------------------------------------------------
+        # TXT
+        # ----------------------------------------------------
 
+        txt_lines = [
 
-# ============================================================
-# 13. EKSPOR LAPORAN TXT DAN CSV
-# ============================================================
+            "MURIA TWILIGHT WATCH V4.6.3",
 
-st.header("13. Ekspor Laporan Diagnostik")
+            "LAPORAN DIAGNOSTIK GEOLOCATION",
 
-diagnostic_rows = [
+            "=" * 60,
 
-    ("Versi aplikasi", "V4.6.2", ""),
-    ("Waktu pengamatan UTC", obs_dt.strftime("%Y-%m-%d %H:%M UTC"), ""),
+            "",
 
-    ("Referensi latitude Muria", MURIA_LAT, "degree"),
-    ("Referensi longitude Muria", MURIA_LON, "degree"),
+            "Catatan:",
+            "Round-trip matematis bukan bukti akurasi absolut.",
+            "Belum dilakukan validasi landmark atau coastline.",
+            "Belum dilakukan perbandingan Satpy.",
+            "Raster DN belum didekodekan.",
 
-    ("Satelit", nav["satellite"], ""),
-    ("Processing center", nav["processing_center"], ""),
-    ("Area", nav["area"], ""),
-    ("Byte order", nav["byte_order"], ""),
+            ""
+        ]
 
-    ("Jumlah header block", nav["total_blocks"], ""),
-    ("Panjang total header", nav["total_header_length"], "byte"),
+        for parameter, value, unit in diagnostic_rows:
 
-    ("Sub-satellite longitude", nav["sub_lon"], "degree"),
+            txt_lines.append(
+                f"{parameter}: {value} {unit}".rstrip()
+            )
 
-    ("CFAC", nav["cfac"], ""),
-    ("LFAC", nav["lfac"], ""),
+        txt_report = "\n".join(
+            txt_lines
+        )
 
-    ("COFF", nav["coff"], "pixel"),
-    ("LOFF", nav["loff"], "pixel"),
+        # ----------------------------------------------------
+        # CSV
+        # ----------------------------------------------------
 
-    ("Rs", nav["rs"], "meter"),
-    ("Req", nav["req"], "meter"),
-    ("Rpol", nav["rpol"], "meter"),
+        csv_report = diagnostic_df.to_csv(
+            index=False
+        ).encode("utf-8-sig")
 
-    ("Eccentricity squared", nav["eccentricity_squared"], ""),
-    ("Polar ratio squared", nav["polar_ratio_squared"], ""),
-    ("Equatorial ratio squared", nav["equatorial_ratio_squared"], ""),
-    ("SD coefficient", nav["sd_coefficient"], ""),
+        # ----------------------------------------------------
+        # DOWNLOAD BUTTONS
+        # ----------------------------------------------------
 
-    ("Total segmen", nav["total_segments"], ""),
-    ("Segmen header awal", nav["segment_sequence"], ""),
-    ("First line header awal", nav["first_line_number"], "line"),
+        col_txt, col_csv = st.columns(2)
 
-    ("Jumlah baris per segmen/file", nav["lines"], "line"),
-    ("Jumlah kolom", nav["columns"], "pixel"),
+        with col_txt:
 
-    ("Nomor segmen target", target_seq, ""),
-    ("Nama file segmen target", target_key.split("/")[-1], ""),
+            st.download_button(
+                label="⬇️ DOWNLOAD LAPORAN TXT",
 
-    ("Segmen target dari Block #7", target_nav["segment_sequence"], ""),
-    ("First line segmen target", target_nav["first_line_number"], "line"),
+                data=txt_report.encode("utf-8"),
 
-    ("Baris global Muria", pixel["line_coordinate"], "line"),
-    ("Kolom global Muria", pixel["column_coordinate"], "pixel"),
+                file_name=(
+                    f"muria_v463_"
+                    f"{observation_date:%Y%m%d}_"
+                    f"{observation_time:%H%M}.txt"
+                ),
 
-    ("Baris lokal Muria", local_line, "line"),
-    ("Kolom lokal Muria 0-based", local_col, "pixel"),
-    ("Baris lokal Muria 0-based", local_row, "pixel"),
+                mime="text/plain",
 
-    ("Scan X", pixel["scan_x_rad"], "radian"),
-    ("Scan Y", pixel["scan_y_rad"], "radian"),
+                use_container_width=True
+            )
 
-    ("Reverse latitude", rt["latitude"], "degree"),
-    ("Reverse longitude", rt["longitude"], "degree"),
+        with col_csv:
 
-    ("Round-trip error", rt["distance_error_m"], "meter"),
+            st.download_button(
+                label="⬇️ DOWNLOAD DATA CSV",
 
-    ("Resolusi timur-barat", res["east_west_m"], "meter/pixel"),
-    ("Resolusi utara-selatan", res["north_south_m"], "meter/pixel"),
+                data=csv_report,
 
-    ("Nama file segmen cocok", filename_seq_matches, ""),
-    ("First line positif", first_line_positive, ""),
-    ("Navigasi konsisten", same_nav, ""),
-    ("Koordinat lokal valid", local_valid, ""),
+                file_name=(
+                    f"muria_v463_"
+                    f"{observation_date:%Y%m%d}_"
+                    f"{observation_time:%H%M}.csv"
+                ),
 
-    ("Pemeriksaan lolos", f"{passed}/{len(checks)}", "")
-]
+                mime="text/csv",
 
-diagnostic_df = pd.DataFrame(
-    diagnostic_rows,
-    columns=["Parameter", "Nilai", "Satuan"]
-)
+                use_container_width=True
+            )
 
-csv_bytes = diagnostic_df.to_csv(
-    index=False
-).encode("utf-8-sig")
+        st.subheader("Pratinjau Laporan")
 
+        st.dataframe(
+            diagnostic_df,
+            use_container_width=True,
+            hide_index=True
+        )
 
-# ============================================================
-# TXT REPORT
-# ============================================================
+        # ----------------------------------------------------
+        # FINAL STATUS
+        # ----------------------------------------------------
 
-txt_report = [
+        st.header("13. Status Validasi")
 
-    "MURIA TWILIGHT WATCH V4.6.2",
-    "LAPORAN DIAGNOSTIK GEOLOCATION",
-    "=" * 58,
+        if passed == len(checks):
 
-    "Catatan: round-trip matematis bukan bukti akurasi absolut.",
+            st.success(
+                "Semua pemeriksaan parameter berhasil. "
+                "Akurasi absolut belum tervalidasi."
+            )
 
-    "Catatan: belum ada validasi landmark/coastline "
-    "atau perbandingan Satpy.",
+        else:
 
-    ""
-]
+            st.warning(
+                "Sebagian pemeriksaan belum berhasil. "
+                "Perlu pemeriksaan lanjutan."
+            )
 
-for name, value, unit in diagnostic_rows:
+        st.warning(
+            """
+            BATASAN ILMIAH V4.6.3
 
-    txt_report.append(
-        f"{name}: {value} {unit}".rstrip()
-    )
+            1. Perhitungan menggunakan parameter geometri HSD.
+            2. Round-trip tidak membuktikan akurasi absolut.
+            3. Penentuan nomor segmen menggunakan asumsi
+               jumlah baris per segmen.
+            4. Metadata Block #7 segmen target diperiksa,
+               tetapi pemetaan semua segmen belum diverifikasi.
+            5. Raster DN belum didekodekan.
+            6. Belum ada perbandingan hasil Satpy.
+            7. Belum ada validasi landmark dan coastline.
+            """
+        )
 
-txt_report = "\n".join(txt_report)
+    except Exception as error:
 
+        st.error(
+            f"PROSES GAGAL: {error}"
+        )
 
-# ============================================================
-# DOWNLOAD BUTTONS
-# ============================================================
+        st.exception(error)
 
-d1, d2 = st.columns(2)
+    finally:
 
-with d1:
+        # Membersihkan file sementara
+        for temporary_path in temporary_files:
 
-    st.download_button(
-        "⬇️ DOWNLOAD LAPORAN TXT",
+            if (
+                temporary_path
+                and os.path.exists(temporary_path)
+            ):
 
-        data=txt_report.encode("utf-8"),
+                try:
 
-        file_name=(
-            f"muria_v462_"
-            f"{obs_date:%Y%m%d}_"
-            f"{obs_time:%H%M}.txt"
-        ),
+                    os.remove(
+                        temporary_path
+                    )
 
-        mime="text/plain",
+                except OSError:
 
-        use_container_width=True
-    )
-
-with d2:
-
-    st.download_button(
-        "⬇️ DOWNLOAD DATA CSV",
-
-        data=csv_bytes,
-
-        file_name=(
-            f"muria_v462_"
-            f"{obs_date:%Y%m%d}_"
-            f"{obs_time:%H%M}.csv"
-        ),
-
-        mime="text/csv",
-
-        use_container_width=True
-    )
-
-st.subheader("Pratinjau Seluruh Data Diagnostik")
-
-st.dataframe(
-    diagnostic_df,
-    use_container_width=True,
-    hide_index=True
-)
+                    pass
 
 
 # ============================================================
-# 14. STATUS VALIDASI
+# FOOTER
 # ============================================================
 
-st.header("14. Status Validasi")
-
-if passed == len(checks):
-
-    st.success(
-        "Pemeriksaan parameter dan indeks segmen lolos. "
-        "Akurasi absolut belum tervalidasi."
-    )
-
-else:
-
-    st.warning(
-        "Masih ada parameter yang perlu diperiksa. "
-        "Jangan menganggap posisi piksel tervalidasi."
-    )
-
-
-st.warning("""
-BATASAN V4.6.2
-
-1. Menggunakan persamaan geostasioner langsung dengan parameter HSD.
-2. Round-trip menguji konsistensi matematis saja.
-3. Nomor segmen ditentukan dari baris global, lalu header segmen target diperiksa.
-4. Raster/piksel belum didekodekan atau diperiksa nilai DN-nya.
-5. Belum dibandingkan dengan Satpy.
-6. Belum diuji terhadap landmark atau garis pantai untuk akurasi absolut.
-""")
+st.divider()
 
 st.caption(
-    "MURIA TWILIGHT WATCH V4.6.2 | Direct HSD Geolocation"
+    "MURIA TWILIGHT WATCH V4.6.3 "
+    "| Himawari-9 B13 "
+    "| HSD Geolocation Diagnostics"
 )
-
-
-# ============================================================
-# CLEANUP TEMPORARY FILES
-# ============================================================
-
-finally:
-    for path in temp_paths:
-
-        if path and os.path.exists(path):
-
-            try:
-                os.remove(path)
-
-            except OSError:
-                pass
